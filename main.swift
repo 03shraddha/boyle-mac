@@ -122,7 +122,8 @@ enum TextChunker {
         // A URL is read as the word "link". Punctuation after it stays.
         s = s.replacingOccurrences(of: "https?://\\S+?(?=[.,;:!?)\\]]*(\\s|$))", with: "link", options: .regularExpression)
         // Slack emoji codes such as :tada:, and emoji characters.
-        s = s.replacingOccurrences(of: ":[a-z0-9_+\\-]+:", with: " ", options: .regularExpression)
+        // A code starts with a letter, so a time such as 10:30:45 stays whole.
+        s = s.replacingOccurrences(of: "(?<![\\p{L}\\d]):[a-z][a-z0-9_+\\-]*:(?![\\p{L}\\d])", with: " ", options: .regularExpression)
         s = String(String.UnicodeScalarView(s.unicodeScalars.filter {
             !($0.properties.isEmojiPresentation || $0.value == 0xFE0F || $0.value == 0x200D)
         }))
@@ -131,6 +132,32 @@ enum TextChunker {
         s = s.replacingOccurrences(of: "(?m)^[ \\t]*\\[?\\d{1,2}:\\d{2}(?:[ \u{202F}]?[AaPp][Mm])?\\]?[ \\t]*$", with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: "\\[\\d{1,2}:\\d{2}(?:[ \u{202F}]?[AaPp][Mm])?\\]", with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: "\\(edited\\)", with: " ", options: .regularExpression)
+        // "@Dhruv" is read as the name.
+        s = s.replacingOccurrences(of: "(?<![\\p{L}\\d])@(?=\\p{L})", with: "", options: .regularExpression)
+        // Technical text. A voice cannot say these marks, so write the word
+        // that a person would say.
+        s = s.replacingOccurrences(of: "(?<=\\d)[ ]?[–—-][ ]?(?=\\d)(?![\\d]{0,3}[-/]\\d)", with: " to ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "[~≈](?=\\d)", with: "about ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<=\\d)[ ]?ms\\b", with: " milliseconds", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\bp(50|75|90|95|99)\\b", with: "P $1", options: .regularExpression)
+        s = s.replacingOccurrences(of: " / ", with: ", ")
+        s = s.replacingOccurrences(of: "[ ]?(?:->|→|=>)[ ]?", with: " to ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "[ ]?(?:>=|≥)[ ]?", with: " at least ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "[ ]?(?:<=|≤)[ ]?", with: " at most ", options: .regularExpression)
+        // The voice spells "realtime" letter by letter and reads a short
+        // lowercase acronym as a word. A colon before a number sounds like a ratio.
+        s = s.replacingOccurrences(of: "(?i)\\brealtime\\b", with: "real time", options: .regularExpression)
+        for word in ["stt", "asr", "tts", "api", "gpu", "cpu", "llm", "sdk", "url", "grpc", "http", "json", "sql", "vad", "wer", "ttft"] {
+            s = s.replacingOccurrences(of: "(?<![\\p{L}\\d])\(word)(s?)(?![\\p{L}\\d])", with: "\(word.uppercased())$1", options: .regularExpression)
+        }
+        s = s.replacingOccurrences(of: "(?<=[\\p{L}\\d)]):[ ]+(?=\\d)", with: ", ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<=\\d)-(?=\\p{L})", with: " ", options: .regularExpression)
+        // model:version, key=value, snake_case, camelCase and path/names
+        // become separate words.
+        s = s.replacingOccurrences(of: "(?<=\\p{L})[:=](?=[\\p{L}\\d])", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<=[\\p{L}\\d])[_./](?=\\p{L})(?=\\S*[_/])", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<=\\p{Ll})(?=\\p{Lu}\\p{Ll})", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "[{}\\[\\]<>\\\\^$]+", with: " ", options: .regularExpression)
         // Each list item is its own sentence.
         s = s.replacingOccurrences(of: "\\n[ \\t]*(?:[-•*·]|\\d{1,2}[.)])[ \\t]+", with: "\u{2029}", options: .regularExpression)
         s = s.replacingOccurrences(of: "```", with: " ")
