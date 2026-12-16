@@ -31,6 +31,38 @@ enum Config {
     static let prefetchAhead = 4
     static let maxParallelRequests = 3
     static let requestTimeout: TimeInterval = 25
+    /// Sarvam's guide: retry only 429, 500, 502 and 503, with a wait that
+    /// starts at 1 second and doubles. A listener is waiting, so stop at 4 tries.
+    static let maxAttempts = 4
+    static let retryStatuses: Set<Int> = [429, 500, 502, 503, 504]
+}
+
+// MARK: - Log
+
+/// ~/Library/Logs/Boyle.log holds one line per step, to find out why a read
+/// failed. It never holds the selected text, only its length.
+enum Log {
+    private static let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Logs/Boyle.log")
+    private static let queue = DispatchQueue(label: "boyle.log")
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"; return f
+    }()
+
+    static func write(_ line: String) {
+        let text = "\(stamp.string(from: Date())) \(line)\n"
+        queue.async {
+            let fm = FileManager.default
+            if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 300_000 {
+                try? fm.removeItem(at: url)
+            }
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile(); h.write(Data(text.utf8)); try? h.close()
+            } else {
+                try? Data(text.utf8).write(to: url)
+            }
+        }
+    }
 }
 
 enum Prefs {
@@ -94,6 +126,11 @@ enum TextChunker {
         s = String(String.UnicodeScalarView(s.unicodeScalars.filter {
             !($0.properties.isEmojiPresentation || $0.value == 0xFE0F || $0.value == 0x200D)
         }))
+        // Slack puts a time on its own line, or in brackets, when several
+        // messages are copied. "(edited)" and "New" markers are noise too.
+        s = s.replacingOccurrences(of: "(?m)^[ \\t]*\\[?\\d{1,2}:\\d{2}(?:[ \u{202F}]?[AaPp][Mm])?\\]?[ \\t]*$", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\[\\d{1,2}:\\d{2}(?:[ \u{202F}]?[AaPp][Mm])?\\]", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\(edited\\)", with: " ", options: .regularExpression)
         // Each list item is its own sentence.
         s = s.replacingOccurrences(of: "\\n[ \\t]*(?:[-•*·]|\\d{1,2}[.)])[ \\t]+", with: "\u{2029}", options: .regularExpression)
         s = s.replacingOccurrences(of: "```", with: " ")
@@ -104,6 +141,9 @@ enum TextChunker {
         // paragraph is only a wrap, unless the line already ends a sentence.
         s = s.replacingOccurrences(of: "\\n[ \\t]*\\n+", with: "\u{2029}", options: .regularExpression)
         s = s.replacingOccurrences(of: "([.!?:;।])\\n", with: "$1\u{2029}", options: .regularExpression)
+        // A short line is a chat message or a heading, so its end is a real
+        // break. A long line is wrapped text (a PDF), so it joins the next.
+        s = s.replacingOccurrences(of: "(?m)^([^\\n\u{2029}]{1,60})\\n", with: "$1\u{2029}", options: .regularExpression)
         s = s.replacingOccurrences(of: "\n", with: " ")
         s = s.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,16 +205,29 @@ enum TextChunker {
         return parts
     }
 
-    /// Bulbul needs a language code. Text that is mostly Devanagari is Hindi;
-    /// everything else goes as Indian English, which the default voice reads
-    /// together with Hindi words.
+    /// Unicode block of each Indic script, with the Bulbul language code.
+    private static let scripts: [(range: ClosedRange<UInt32>, code: String)] = [
+        (0x0900...0x097F, "hi-IN"), (0x0980...0x09FF, "bn-IN"), (0x0A00...0x0A7F, "pa-IN"),
+        (0x0A80...0x0AFF, "gu-IN"), (0x0B00...0x0B7F, "od-IN"), (0x0B80...0x0BFF, "ta-IN"),
+        (0x0C00...0x0C7F, "te-IN"), (0x0C80...0x0CFF, "kn-IN"), (0x0D00...0x0D7F, "ml-IN"),
+    ]
+
+    /// Bulbul needs a language code, and the code also guides how it reads
+    /// numbers and dates. Text that is mostly in one Indic script gets that
+    /// language. Everything else goes as Indian English, which the default
+    /// voice reads together with Hindi words.
     static func languageCode(for s: String) -> String {
-        var letters = 0, devanagari = 0
+        var letters = 0
+        var counts: [String: Int] = [:]
         for u in s.unicodeScalars where CharacterSet.letters.contains(u) {
             letters += 1
-            if (0x0900...0x097F).contains(u.value) { devanagari += 1 }
+            if u.value >= 0x0900, u.value <= 0x0D7F,
+               let hit = scripts.first(where: { $0.range.contains(u.value) }) {
+                counts[hit.code, default: 0] += 1
+            }
         }
-        return letters > 0 && devanagari * 2 > letters ? "hi-IN" : "en-IN"
+        guard let top = counts.max(by: { $0.value < $1.value }), top.value * 2 > letters else { return "en-IN" }
+        return top.key
     }
 }
 
@@ -188,16 +241,35 @@ enum SarvamTTS {
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = Config.requestTimeout
+        c.waitsForConnectivity = false
         return URLSession(configuration: c)
     }()
 
-    /// One attempt plus one retry for a network fault or a 5xx answer.
+    /// A message the listener can act on, from the status and Sarvam's error code.
+    private static func explain(status: Int, code: String, detail: String) -> String {
+        switch (status, code) {
+        case (403, _), (401, _), (_, "invalid_api_key_error"):
+            return "Sarvam did not accept the API key. Set it again from the menu."
+        case (402, _), (_, "insufficient_quota_error"):
+            return "The Sarvam account has no credits left. Add credits, then press Play."
+        case (_, "seat_budget_exhausted_error"):
+            return "The Sarvam spend budget for this seat is used up."
+        case (429, _):
+            return "Sarvam rate limit reached. Wait a moment, then press Play."
+        case (500..., _):
+            return "Sarvam is not answering now (HTTP \(status)). Press Play to try again."
+        default:
+            return "Sarvam returned HTTP \(status). \(detail)"
+        }
+    }
+
+    /// Calls Sarvam with retries. Returns a function that cancels the call.
     static func synthesize(_ text: String, apiKey: String, speaker: String,
                            completion: @escaping (Result<Data, TTSError>) -> Void) -> () -> Void {
         final class Box { var cancelled = false; var task: URLSessionDataTask? }
         let box = Box()
 
-        func attempt(_ n: Int) {
+        func attempt(_ n: Int, speaker: String) {
             var req = URLRequest(url: Config.endpoint)
             req.httpMethod = "POST"
             req.setValue(apiKey, forHTTPHeaderField: "api-subscription-key")
@@ -206,44 +278,61 @@ enum SarvamTTS {
                 "text": text,
                 "language_code": TextChunker.languageCode(for: text),
                 "model": Config.model,
+                // Sarvam's guide: always send the speaker.
                 "speaker": speaker,
                 "pace": 1.0,
                 "temperature": 0.6,
                 "speech_sample_rate": 24000,
                 "output_audio_codec": "mp3",
+                // Sarvam reads numbers, dates and amounts as words.
+                "enable_preprocessing": true,
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
             box.task = session.dataTask(with: req) { data, response, error in
                 if box.cancelled { return }
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                let retryable = error != nil || status >= 500 || status == 429
-                if retryable && n == 0 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) { if !box.cancelled { attempt(1) } }
+                let http = response as? HTTPURLResponse
+                let status = http?.statusCode ?? 0
+                let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let err = json?["error"] as? [String: Any]
+                let code = err?["code"] as? String ?? ""
+                let detail = err?["message"] as? String
+                    ?? data.flatMap { String(data: $0.prefix(200), encoding: .utf8) } ?? ""
+
+                if status == 200, let audios = json?["audios"] as? [String], let first = audios.first,
+                   let audio = Data(base64Encoded: first), !audio.isEmpty {
+                    return completion(.success(audio))
+                }
+
+                // The saved voice is not in this model any more: use the default voice.
+                if status == 400 || status == 422, detail.lowercased().contains("speaker"), speaker != Config.defaultSpeaker {
+                    Log.write("tts speaker \(speaker) refused, using default")
+                    DispatchQueue.main.async { Prefs.speaker = Config.defaultSpeaker }
+                    return attempt(n, speaker: Config.defaultSpeaker)
+                }
+
+                // A budget that is used up does not come back with a retry.
+                let retryable = (error != nil || Config.retryStatuses.contains(status) || status == 200)
+                    && code != "seat_budget_exhausted_error"
+                if retryable && n + 1 < Config.maxAttempts {
+                    var wait = pow(2.0, Double(n))          // 1 s, 2 s, 4 s
+                    if let h = http?.value(forHTTPHeaderField: "Retry-After"), let secs = Double(h) { wait = min(max(secs, 0.5), 15) }
+                    wait += Double.random(in: 0...0.3)
+                    Log.write("tts retry \(n + 1) status \(status) \(code) wait \(String(format: "%.1f", wait))")
+                    DispatchQueue.global().asyncAfter(deadline: .now() + wait) { if !box.cancelled { attempt(n + 1, speaker: speaker) } }
                     return
                 }
                 if let error = error {
-                    return completion(.failure(TTSError(message: "Cannot reach Sarvam: \(error.localizedDescription)")))
+                    Log.write("tts network error \((error as NSError).code)")
+                    return completion(.failure(TTSError(message: "Cannot reach Sarvam. Check the internet connection, then press Play.")))
                 }
-                if status == 401 || status == 403 {
-                    return completion(.failure(TTSError(message: "Sarvam did not accept the API key. Set it again from the menu.")))
-                }
-                if status == 429 {
-                    return completion(.failure(TTSError(message: "Sarvam rate limit reached. Wait a moment, then press Play.")))
-                }
-                guard status == 200, let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let audios = json["audios"] as? [String], let first = audios.first,
-                      let audio = Data(base64Encoded: first), !audio.isEmpty else {
-                    let detail = data.flatMap { String(data: $0.prefix(200), encoding: .utf8) } ?? ""
-                    return completion(.failure(TTSError(message: "Sarvam returned HTTP \(status). \(detail)")))
-                }
-                completion(.success(audio))
+                Log.write("tts failed status \(status) \(code)")
+                completion(.failure(TTSError(message: explain(status: status, code: code, detail: detail))))
             }
             box.task?.resume()
         }
 
-        attempt(0)
+        attempt(0, speaker: speaker)
         return {
             box.cancelled = true
             box.task?.cancel()
@@ -286,9 +375,50 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         chunks = parts
         index = 0
         state = .loading
+        Log.write("read start chars \(text.count) chunks \(parts.count)")
         fill()
+        startWatchdog()
         onChange?()
         return true
+    }
+
+    /// The voice changed in the menu: make the audio after this chunk again.
+    func speakerChanged() {
+        guard hasContent else { return }
+        for (i, cancel) in inFlight where i != index { cancel(); inFlight[i] = nil }
+        for i in audio.keys where i > index { audio[i] = nil }
+        fill()
+    }
+
+    // When the output device changes (AirPods connect or go away), the
+    // player can stop without a word. Twice a second, check that a player
+    // that should play does play, and start it again from the same position.
+    private var watchdog: Timer?
+    private var stalledTicks = 0
+
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        stalledTicks = 0
+        watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkPlayer() }
+    }
+
+    private func checkPlayer() {
+        guard state == .playing, let p = player, let data = audio[index] else { stalledTicks = 0; return }
+        if p.isPlaying { stalledTicks = 0; return }
+        stalledTicks += 1
+        guard stalledTicks >= 2 else { return }
+        stalledTicks = 0
+        let position = p.currentTime
+        Log.write("player stalled at \(String(format: "%.1f", position)) s, restarting")
+        p.delegate = nil
+        p.stop()
+        guard let fresh = try? AVAudioPlayer(data: data) else { return }
+        fresh.delegate = self
+        fresh.enableRate = true
+        fresh.rate = Prefs.rate
+        fresh.currentTime = min(position, max(fresh.duration - 0.05, 0))
+        fresh.play()
+        player = fresh
     }
 
     func stop() {
@@ -298,6 +428,8 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
 
     private func reset() {
         generation += 1
+        watchdog?.invalidate()
+        watchdog = nil
         inFlight.values.forEach { $0() }
         inFlight.removeAll()
         audio.removeAll()
@@ -385,6 +517,7 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
                     self.trimCache()
                     if i == self.index { self.playIfReady() }
                 case .failure(let err):
+                    Log.write("chunk \(i + 1) failed")
                     self.failed.insert(i)
                     // Stop on the chunk that failed. Skipping it would hide
                     // text from the listener.
@@ -417,8 +550,11 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
             player = p
             state = .playing
         } catch {
+            // Bad audio bytes: drop them, so Play fetches this part again.
+            audio[index] = nil
             state = .paused
-            onError?("Could not play the audio for this part.")
+            Log.write("chunk \(index + 1) audio did not decode")
+            onError?("Could not play the audio for this part. Press Play to try again.")
         }
         onChange?()
     }
@@ -429,6 +565,8 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         if index + 1 < chunks.count {
             index += 1
             state = .loading
+            // A chunk that failed while it was fetched ahead gets a new try now.
+            failed.remove(index)
             fill()
             playIfReady()
             onChange?()
@@ -449,23 +587,88 @@ enum Selection {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
-    /// Ask the focused element for its selected text. Native Mac apps answer.
+    private static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success ? value : nil
+    }
+
+    private static func children(_ el: AXUIElement) -> [AXUIElement] {
+        (attr(el, kAXChildrenAttribute as String) as? [AXUIElement]) ?? []
+    }
+
+    /// Way 1. Ask the focused element for its selected text. Native Mac apps
+    /// (Mail, Notes, Preview, Safari) answer. Nothing touches the clipboard.
     private static func viaAccessibility() -> String? {
         let system = AXUIElementCreateSystemWide()
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let element = focused, CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXSelectedTextAttribute as CFString, &value) == .success,
-              let text = value as? String else { return nil }
+        AXUIElementSetMessagingTimeout(system, 0.5)
+        guard let focused = attr(system, kAXFocusedUIElementAttribute as String),
+              CFGetTypeID(focused) == AXUIElementGetTypeID(),
+              let text = attr(focused as! AXUIElement, kAXSelectedTextAttribute as String) as? String else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Slack, Claude and other Electron apps do not answer the question
-    /// above. Press Cmd+C for the user, read the clipboard, then put the old
-    /// clipboard content back.
-    private static func viaCopy(completion: @escaping (String?) -> Void) {
+    /// Way 2. Press the app's own Edit > Copy menu item. Slack and Claude are
+    /// Electron apps: they do not answer way 1, but they have this menu item.
+    /// No key press is sent, so keys that are still held down do no harm.
+    private static func pressCopyMenuItem(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let bar = attr(app, kAXMenuBarAttribute as String), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
+        // Skip the Apple menu. Edit is one of the first few menus.
+        for top in children(bar as! AXUIElement).dropFirst().prefix(7) {
+            for menu in children(top) {
+                for item in children(menu) {
+                    guard (attr(item, kAXMenuItemCmdCharAttribute as String) as? String) == "C",
+                          ((attr(item, kAXMenuItemCmdModifiersAttribute as String) as? Int) ?? 0) == 0 else { continue }
+                    if (attr(item, kAXEnabledAttribute as String) as? Bool) == false { return false }
+                    return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+                }
+            }
+        }
+        return false
+    }
+
+    /// Way 3. Send Command+C as key presses.
+    private static func sendCopyKeys() {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true)
+        let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false)
+        down?.flags = .maskCommand
+        up?.flags = .maskCommand
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
+    }
+
+    /// The hotkey is Control+Option+R. Those keys can still be down when the
+    /// handler runs, and a Command+C sent then arrives as Ctrl+Opt+Cmd+C,
+    /// which copies nothing. Wait for the keys to come up first.
+    private static func whenModifiersReleased(_ work: @escaping () -> Void) {
+        var tries = 0
+        func check() {
+            tries += 1
+            let held = CGEventSource.flagsState(.combinedSessionState)
+                .intersection([.maskControl, .maskAlternate, .maskShift, .maskCommand])
+            if held.isEmpty || tries > 60 { work() }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: check) }
+        }
+        check()
+    }
+
+    /// Wait until the clipboard changes, for at most `seconds`.
+    private static func waitForCopy(since before: Int, seconds: Double, done: @escaping (Bool) -> Void) {
+        let deadline = Date().addingTimeInterval(seconds)
+        func poll() {
+            if NSPasteboard.general.changeCount != before { done(true) }
+            else if Date() > deadline { done(false) }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: poll) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: poll)
+    }
+
+    /// Ways 2 and 3 use the clipboard. Save its content first and put it back
+    /// after, so the user's last copy is not lost.
+    private static func viaCopy(pid: pid_t?, completion: @escaping (String?, String) -> Void) {
         let pb = NSPasteboard.general
         let saved: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
             var copy: [NSPasteboard.PasteboardType: Data] = [:]
@@ -474,18 +677,11 @@ enum Selection {
         }
         let before = pb.changeCount
 
-        let source = CGEventSource(stateID: .combinedSessionState)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
-
-        var tries = 0
-        func poll() {
-            tries += 1
-            if pb.changeCount != before {
+        func finish(_ changed: Bool, _ way: String) {
+            guard changed else { return completion(nil, way) }
+            // A big selection can reach the clipboard a moment after the
+            // change count moves. Give it one more beat.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
                 let text = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 pb.clearContents()
                 if !saved.isEmpty {
@@ -495,34 +691,48 @@ enum Selection {
                         return item
                     })
                 }
-                completion((text?.isEmpty ?? true) ? nil : text)
-            } else if tries < 16 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: poll)
-            } else {
-                completion(nil)
+                completion((text?.isEmpty ?? true) ? nil : text, way)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
-    }
 
-    /// The hotkey is Control+Option+R. Those keys are still down when the
-    /// handler runs, and a Cmd+C sent then arrives as Ctrl+Opt+Cmd+C, which
-    /// copies nothing. Wait for the keys to come up first.
-    private static func whenModifiersReleased(_ work: @escaping () -> Void) {
-        var tries = 0
-        func check() {
-            tries += 1
-            let held = CGEventSource.flagsState(.combinedSessionState)
-                .intersection([.maskControl, .maskAlternate, .maskShift, .maskCommand])
-            if held.isEmpty || tries > 40 { work() }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: check) }
+        func keys() {
+            // A password field turns on secure input. macOS then blocks
+            // key presses from other apps.
+            if IsSecureEventInputEnabled() { Log.write("selection: secure input is on") }
+            whenModifiersReleased {
+                sendCopyKeys()
+                waitForCopy(since: before, seconds: 1.2) { finish($0, "keys") }
+            }
         }
-        check()
+
+        if let pid = pid, pressCopyMenuItem(pid: pid) {
+            waitForCopy(since: before, seconds: 0.6) { changed in
+                if changed { finish(true, "menu") } else { keys() }
+            }
+        } else {
+            keys()
+        }
     }
 
+    private static var busy = false
+
+    /// Gives the selected text of the frontmost app, or nil when no way worked.
     static func read(completion: @escaping (String?) -> Void) {
-        if let text = viaAccessibility() { return completion(text) }
-        whenModifiersReleased { viaCopy(completion: completion) }
+        // A second hotkey press while the first is still at work is dropped.
+        guard !busy else { return }
+        let front = NSWorkspace.shared.frontmostApplication
+        let name = front?.localizedName ?? "?"
+        if let text = viaAccessibility() {
+            Log.write("selection from \(name): accessibility, \(text.count) chars")
+            return completion(text)
+        }
+        busy = true
+        let own = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        viaCopy(pid: own ? nil : front?.processIdentifier) { text, way in
+            busy = false
+            Log.write("selection from \(name): \(way), \(text.map { "\($0.count) chars" } ?? "nothing")")
+            completion(text)
+        }
     }
 }
 
@@ -752,6 +962,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let reader = Reader()
     private var player: PlayerController!
     private var hotKeys: [EventHotKeyRef?] = []
+    /// Hotkeys that another app already holds. The menu still works for them.
+    private var takenHotKeys: [String] = []
+    /// The app the user worked in last. A click on the Dock icon makes Boyle
+    /// the front app, so the selection must be read from this one.
+    private var lastApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         player = PlayerController(reader: reader)
@@ -768,6 +983,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         registerHotKeys()
+        lastApp = NSWorkspace.shared.frontmostApplication
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                self?.lastApp = app
+            }
+        }
+        Log.write("launch, accessibility \(Selection.isTrusted ? "on" : "off"), key \(KeyStore.read() == nil ? "missing" : "set"), hotkeys taken: \(takenHotKeys)")
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
 
@@ -805,6 +1029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         _ = add("Read Selected Text", #selector(readSelection), key: "r", mods: [.control, .option])
+        _ = add("Read Clipboard", #selector(readClipboard), key: "c", mods: [.control, .option])
         if reader.hasContent {
             _ = add(reader.state == .paused ? "Play" : "Pause", #selector(togglePause), key: "p", mods: [.control, .option])
             _ = add("Stop", #selector(stopReading))
@@ -835,6 +1060,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !Selection.isTrusted {
             _ = add("Allow Accessibility Access…", #selector(openAccessibilitySettings))
         }
+        if !takenHotKeys.isEmpty {
+            _ = add("Another app uses \(takenHotKeys.joined(separator: ", ")). Use this menu.", nil)
+        }
         _ = add(KeyStore.read() == nil ? "Set Sarvam API Key…" : "Change Sarvam API Key…", #selector(askForKey))
         let login = add("Start at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -845,26 +1073,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Actions
 
     @objc func readSelection() {
+        guard let key = KeyStore.read() else { return askForKey() }
         guard Selection.isTrusted else {
-            player.showMessage("Boyle needs Accessibility access to read your selection. Turn it on in System Settings, then try again.")
+            // Without Accessibility access Boyle cannot copy for the user.
+            // The clipboard needs no permission, so offer that way.
+            player.showMessage("Boyle needs Accessibility access to read a selection. Turn it on in System Settings. Until then: copy the text with Command+C, then press Control+Option+C.", seconds: 9)
             Selection.promptForAccess()
             return
         }
-        guard let key = KeyStore.read() else { return askForKey() }
         Selection.read { [weak self] text in
             guard let self = self else { return }
-            guard let text = text, self.reader.start(text: text, apiKey: key) else {
-                self.player.showMessage("Select some text first, then press Control+Option+R.", seconds: 4)
+            guard let text = text else {
+                let secure = IsSecureEventInputEnabled()
+                self.player.showMessage(secure
+                    ? "A password field blocks Boyle now. Copy the text with Command+C, then press Control+Option+C."
+                    : "No selected text found. Select text and press Control+Option+R. If that fails, copy it and press Control+Option+C.",
+                    seconds: 6)
                 return
             }
+            if !self.reader.start(text: text, apiKey: key) {
+                self.player.showMessage("That selection has no words to read.", seconds: 4)
+            }
         }
+    }
+
+    /// Works with no permission at all: the user copies, Boyle reads.
+    @objc func readClipboard() {
+        guard let key = KeyStore.read() else { return askForKey() }
+        guard let text = NSPasteboard.general.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            player.showMessage("The clipboard has no text. Copy some text with Command+C first.", seconds: 4)
+            return
+        }
+        Log.write("read clipboard, \(text.count) chars")
+        if !reader.start(text: text, apiKey: key) {
+            player.showMessage("The clipboard has no words to read.", seconds: 4)
+        }
+    }
+
+    /// A click on the Dock icon while Boyle runs: go back to the app the user
+    /// was in, then read its selection.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let app = lastApp, !app.isTerminated {
+            app.activate(options: [])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.readSelection() }
+        } else {
+            player.showMessage("Select text in any app, then press Control+Option+R.", seconds: 5)
+        }
+        return false
     }
 
     @objc func togglePause() { reader.togglePause() }
     @objc func stopReading() { reader.stop() }
 
     @objc func pickSpeaker(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String { Prefs.speaker = id }
+        if let id = sender.representedObject as? String, id != Prefs.speaker {
+            Prefs.speaker = id
+            reader.speakerChanged()
+        }
     }
 
     @objc func pickRate(_ sender: NSMenuItem) {
@@ -925,17 +1191,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
             let app = Unmanaged<AppDelegate>.fromOpaque(userData!).takeUnretainedValue()
             DispatchQueue.main.async {
-                if id.id == 1 { app.readSelection() } else { app.togglePause() }
+                switch id.id {
+                case 1: app.readSelection()
+                case 2: app.togglePause()
+                default: app.readClipboard()
+                }
             }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
 
         let signature: OSType = 0x424F594C // "BOYL"
-        for (id, key) in [(UInt32(1), kVK_ANSI_R), (UInt32(2), kVK_ANSI_P)] {
+        for (id, key, name) in [(UInt32(1), kVK_ANSI_R, "⌃⌥R"), (UInt32(2), kVK_ANSI_P, "⌃⌥P"), (UInt32(3), kVK_ANSI_C, "⌃⌥C")] {
             var ref: EventHotKeyRef?
-            RegisterEventHotKey(UInt32(key), UInt32(controlKey | optionKey),
-                                EventHotKeyID(signature: signature, id: id),
-                                GetApplicationEventTarget(), 0, &ref)
+            let status = RegisterEventHotKey(UInt32(key), UInt32(controlKey | optionKey),
+                                             EventHotKeyID(signature: signature, id: id),
+                                             GetApplicationEventTarget(), 0, &ref)
+            if status != noErr { takenHotKeys.append(name) }
             hotKeys.append(ref)
         }
     }
@@ -962,6 +1233,13 @@ if arguments.contains("--chunks") {
     for (i, c) in TextChunker.chunks(from: input).enumerated() {
         print("\(i + 1) [\(TextChunker.languageCode(for: c)) \(c.count)] \(c)")
     }
+    exit(0)
+}
+
+// A second copy would fight the first for the hotkeys. Keep the one that runs.
+if !arguments.contains("--say"),
+   NSRunningApplication.runningApplications(withBundleIdentifier: "local.boyle")
+    .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
     exit(0)
 }
 

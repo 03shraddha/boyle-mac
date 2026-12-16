@@ -16,10 +16,11 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key><string>local.boyle</string>
     <key>CFBundleExecutable</key><string>Boyle</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
+    <key>CFBundleIconFile</key><string>Boyle</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSServices</key>
     <array>
@@ -35,6 +36,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+
+[ -f Boyle.icns ] && mkdir -p "$APP/Contents/Resources" && cp Boyle.icns "$APP/Contents/Resources/"
 
 swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/Boyle" \
     -framework Cocoa -framework Carbon -framework AVFoundation -framework ServiceManagement

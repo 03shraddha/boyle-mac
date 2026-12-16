@@ -14,6 +14,7 @@ It works in Slack, Claude, Mail, Preview (PDFs), Notes, and browsers.
 |---------|--------------|
 | Control+Option+R | Read the selected text |
 | Control+Option+P | Pause or play |
+| Control+Option+C | Read the clipboard (copy the text first) |
 | Back and Forward buttons | Move one sentence |
 | 1.2× button | Change the speed |
 | ✕ button | Stop and close the player |
@@ -44,7 +45,25 @@ open Boyle.app
 
 ## How it reads the selection
 
-Boyle first asks macOS for the selected text of the focused app. Native apps answer this request. Slack, Claude, and other Electron apps do not, so Boyle then presses Cmd+C for you, reads the clipboard, and puts your earlier clipboard content back.
+Boyle tries three ways, in this order:
+
+1. It asks macOS for the selected text of the focused app. Native apps (Mail, Notes, Preview) answer.
+2. It presses the app's own Edit > Copy menu item. Slack, Claude, and other Electron apps need this way.
+3. It sends Command+C as key presses.
+
+Ways 2 and 3 use the clipboard. Boyle saves your clipboard content first and puts it back after.
+
+If all three fail, copy the text with Command+C and press **Control+Option+C**. That way needs no permission.
+
+A click on the Dock icon while Boyle runs reads the selection of the app you were in.
+
+## If something fails
+
+Boyle writes one line per step to `~/Library/Logs/Boyle.log`. The log holds text lengths only, never the text.
+
+## Sarvam TTS settings
+
+Boyle follows the Sarvam guide: it always sends the speaker, turns on `enable_preprocessing` so numbers and dates are read as words, picks the language code from the script of each sentence (11 languages), and keeps each request far below the 2,500 character limit. It retries only HTTP 429, 500, 502, and 503, waits 1 s, 2 s, then 4 s, and obeys `Retry-After`.
 
 ## Privacy
 
