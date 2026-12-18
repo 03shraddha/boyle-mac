@@ -1,47 +1,26 @@
-# Boyle for Mac
+<h1 align="center">🔊 Boyle for Mac</h1>
+
+<p align="center"><b>Reads the text you select in any Mac app out loud, with one shortcut.</b></p>
+
+<p align="center"><img src="assets/readme/hero.png" width="360" alt="The Boyle player panel with back, pause and forward buttons, the speed 1.2x, and the message Select text in any app, then press Control+Option+R"></p>
+
+<p align="center"><a href="https://github.com/03shraddha/boyle-mac"><img alt="GitHub stars" src="https://img.shields.io/github/stars/03shraddha/boyle-mac?logo=github&label=stars"></a> <a href="https://www.apple.com/macos/"><img alt="runs on macOS" src="https://img.shields.io/badge/runs_on-macOS-1e1b4b?logo=apple&logoColor=white"></a> <a href="https://www.sarvam.ai"><img alt="works with Sarvam AI" src="https://img.shields.io/badge/works_with-Sarvam_AI-1e1b4b"></a></p>
 
 A small Mac menu bar app. Select text in any app and Boyle reads it out loud with Sarvam Bulbul TTS.
 
-It works in Slack, Claude, Mail, Preview (PDFs), Notes, and browsers.
+## Features
 
-## Use it
+Boyle for Mac reads the text you select out loud, in a small player at the top right of your screen.
 
-1. Select text in any app.
-2. Press **Control+Option+R**.
-3. A small player opens at the top right of the screen and the audio starts.
+<p align="center">⚡<br><b>Read in one press</b><br>Select text, press one shortcut, and the audio starts.</p>
 
-| Control | What it does |
-|---------|--------------|
-| Control+Option+R | Read the selected text |
-| Control+Option+P | Pause or play |
-| Control+Option+C | Read the clipboard (copy the text first) |
-| Back and Forward buttons | Move one sentence |
-| 1.2× button | Change the speed |
-| ✕ button | Stop and close the player |
+<p align="center">🪟<br><b>Works where you read</b><br>It works in Slack, Claude, Mail, Preview (PDFs), Notes, and browsers.</p>
 
-The menu bar icon has the same commands, a voice list, and a speed list. In native Mac apps you can also right-click the selection and choose **Services > Read Aloud with Boyle**.
+<p align="center">🎚️<br><b>Your own pace</b><br>Pause, skip back or forward one sentence, or change the speed from the player.</p>
 
-## Install
+<p align="center">🗣️<br><b>Indian languages</b><br>Boyle reads Hindi, Tamil, Bengali and other Indian scripts, and Indian English.</p>
 
-1. Download `Boyle.zip` from the Releases page and unzip it.
-2. Move `Boyle.app` to the Applications folder.
-3. Right-click the app and choose **Open** the first time. The app is not notarized, so macOS asks you to confirm.
-4. Paste your Sarvam API key when Boyle asks for it.
-5. Allow **Accessibility** access when macOS asks. Boyle needs it to read the selected text of other apps.
-
-To start Boyle each time you log in, click the menu bar icon and turn on **Start at Login**.
-
-## Build from source
-
-You need the Xcode command line tools.
-
-```bash
-./build.sh
-```
-
-```bash
-open Boyle.app
-```
+<p align="center">📋<br><b>Your clipboard stays yours</b><br>Boyle puts back what you had copied.</p>
 
 ## How it reads the selection
 
@@ -57,14 +36,33 @@ If all three fail, copy the text with Command+C and press **Control+Option+C**. 
 
 A click on the Dock icon while Boyle runs reads the selection of the app you were in.
 
-## If something fails
-
-Boyle writes one line per step to `~/Library/Logs/Boyle.log`. The log holds text lengths only, never the text.
-
 ## Sarvam TTS settings
 
-Boyle follows the Sarvam guide: it always sends the speaker, turns on `enable_preprocessing` so numbers and dates are read as words, picks the language code from the script of each sentence (11 languages), and keeps each request far below the 2,500 character limit. It retries only HTTP 429, 500, 502, and 503, waits 1 s, 2 s, then 4 s, and obeys `Retry-After`.
+Boyle follows the Sarvam guide: it always sends the speaker, turns on enable_preprocessing so numbers and dates are read as words, picks the language code from the script of each sentence (10 languages), and keeps each request far below the 2,500 character limit. It retries only HTTP 429, 500, 502, 503, and 504, waits 1 s, 2 s, then 4 s, and obeys Retry-After.
 
-## Privacy
+## Fit
 
-Boyle sends the selected text to `api.sarvam.ai` to make the audio. It sends nothing else. The API key stays on your Mac in `~/Library/Application Support/Boyle/sarvam-key`, readable only by you.
+- Use it when you want to hear text from Slack, Mail, a PDF or a web page.
+- Look elsewhere when you need audio without internet: Boyle sends the selected text to Sarvam to make it.
+- Look elsewhere when you do not have a Sarvam API key: Boyle makes no audio without one.
+
+Download the app from the Releases page, move it to your Applications folder, and paste your Sarvam API key when Boyle asks for it.
+
+## How it compares
+
+| | [03shraddha/boyle-mac](https://github.com/03shraddha/boyle-mac) | [OneRedOak/speed-read](https://github.com/OneRedOak/speed-read) | [tilakp/aloud](https://github.com/tilakp/aloud) |
+|---|---|---|---|
+| Hotkey | ✅ | ✅ | ✅ |
+| Works offline | ❌ | Optional | ✅ |
+| Voices | Sarvam | ElevenLabs, Kokoro | Kokoro |
+| Credential | API key | Optional | None |
+| Installation | Binary | Source | Binary |
+
+## Security and limits
+
+Boyle needs one credential, your Sarvam API key. It stays on your Mac, readable only by you. Boyle sends the selected text to api.sarvam.ai to make the audio. It sends nothing else.
+
+- ❌ sends telemetry
+- ❌ updates itself
+- ❌ writes your text to its log. The log holds text lengths only.
+- ❌ keeps your clipboard changed. It saves your clipboard first and puts it back after.
