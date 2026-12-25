@@ -10,6 +10,7 @@ import Cocoa
 import Carbon
 import AVFoundation
 import ServiceManagement
+import CryptoKit
 
 // MARK: - Settings
 
@@ -18,9 +19,17 @@ enum Config {
     static let model = "bulbul:v4-flash"
     static let defaultSpeaker = "simran_enhi_customer"
     static let speakers: [(id: String, name: String)] = [
-        ("simran_enhi_customer", "Simran (English + Hindi)"),
-        ("simran_en_sales", "Simran (English)"),
-        ("aparna_en_companion", "Aparna (English)"),
+        ("simran_enhi_customer", "Simran · English + Hindi"),
+        ("simran_en_narration", "Simran · Narration"),
+        ("shubh_en_audiobook", "Shubh · Audiobook"),
+        ("shubh_en_narration", "Shubh · Narration"),
+        ("ishita_en_stories", "Ishita · Stories"),
+        ("aditi_en_stories", "Aditi · Stories"),
+        ("sarang_en_narration", "Sarang · Narration"),
+        ("girish_en_documentary", "Girish · Documentary"),
+        ("amelia_en_conversational", "Amelia · Conversational"),
+        ("aparna_en_companion", "Aparna · Companion"),
+        ("simran_en_sales", "Simran · Sales"),
     ]
     static let rates: [Float] = [0.75, 1.0, 1.2, 1.5, 1.75, 2.0]
     static let defaultRate: Float = 1.2
@@ -65,8 +74,32 @@ enum Log {
     }
 }
 
+/// Flags for a test run from the command line. `--say "text"` or
+/// `--say-file path` starts a read at launch and prints one line per step.
+enum Test {
+    static let args = CommandLine.arguments
+    static let active = args.contains("--say") || args.contains("--say-file")
+    static let mute = args.contains("--mute")
+    private static let began = Date()
+
+    static func value(_ flag: String) -> String? {
+        guard let i = args.firstIndex(of: flag), args.count > i + 1 else { return nil }
+        return args[i + 1]
+    }
+
+    static func trace(_ line: String) {
+        guard active else { return }
+        print(String(format: "%6.2f ", Date().timeIntervalSince(began)) + line)
+        fflush(stdout)
+    }
+}
+
 enum Prefs {
-    private static let d = UserDefaults.standard
+    /// A test run keeps its own settings, so it cannot change the user's.
+    private static let d: UserDefaults = Test.active ? (UserDefaults(suiteName: "local.boyle.test") ?? .standard) : .standard
+
+    private static func flag(_ key: String, _ fallback: Bool) -> Bool { d.object(forKey: key) as? Bool ?? fallback }
+
     static var speaker: String {
         get { d.string(forKey: "speaker") ?? Config.defaultSpeaker }
         set { d.set(newValue, forKey: "speaker") }
@@ -75,6 +108,45 @@ enum Prefs {
         get { let r = d.float(forKey: "rate"); return r > 0 ? r : Config.defaultRate }
         set { d.set(newValue, forKey: "rate") }
     }
+    /// The text scrolls to keep the sentence that plays in view.
+    static var follow: Bool {
+        get { flag("follow", true) }
+        set { d.set(newValue, forKey: "follow") }
+    }
+    /// The line that plays stays in the middle of the text view.
+    static var centered: Bool {
+        get { flag("centered", false) }
+        set { d.set(newValue, forKey: "centered") }
+    }
+    /// Fetch audio for the next few chunks before they are needed.
+    static var prepare: Bool {
+        get { flag("prepare", true) }
+        set { d.set(newValue, forKey: "prepare") }
+    }
+    /// Keep chunk audio on disk.
+    static var saveAudio: Bool {
+        get { flag("saveAudio", true) }
+        set { d.set(newValue, forKey: "saveAudio") }
+    }
+    static var palette: Int {
+        get { d.integer(forKey: "palette") }
+        set { d.set(newValue, forKey: "palette") }
+    }
+    /// The last read: a hash of its text and the chunk it reached.
+    static var resumeHash: String {
+        get { d.string(forKey: "resumeHash") ?? "" }
+        set { d.set(newValue, forKey: "resumeHash") }
+    }
+    static var resumeIndex: Int {
+        get { d.integer(forKey: "resumeIndex") }
+        set { d.set(newValue, forKey: "resumeIndex") }
+    }
+    /// Characters per second of the voice at 1x, learned from past audio.
+    static var charsPerSecond: Double {
+        get { let v = d.double(forKey: "charsPerSecond"); return v > 0 ? v : 14.5 }
+        set { d.set(newValue, forKey: "charsPerSecond") }
+    }
+    static func resetForTest() { d.removePersistentDomain(forName: "local.boyle.test") }
 }
 
 // MARK: - API key
@@ -367,6 +439,81 @@ enum SarvamTTS {
     }
 }
 
+// MARK: - Audio on disk
+
+/// Chunk audio saved in ~/Library/Caches/Boyle/, so the same text plays again
+/// with no network call. A file name is a hash, so no text reaches the disk
+/// in readable form.
+enum AudioCache {
+    static let maxBytes = 200 * 1024 * 1024
+    static let maxAge: TimeInterval = 30 * 24 * 3600
+    private static let queue = DispatchQueue(label: "boyle.cache", qos: .utility)
+
+    static let dir: URL = {
+        if let path = Test.value("--cache-dir") { return URL(fileURLWithPath: path, isDirectory: true) }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Boyle", isDirectory: true)
+    }()
+
+    static func hash(_ s: String) -> String {
+        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Everything that changes the sound is part of the key.
+    static func key(text: String, speaker: String) -> String {
+        hash([Config.model, speaker, TextChunker.languageCode(for: text), text].joined(separator: "\u{0}"))
+    }
+
+    private static func file(_ key: String) -> URL { dir.appendingPathComponent(key + ".mp3") }
+
+    static func read(_ key: String) -> Data? {
+        let url = file(key)
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        // A new date keeps audio that is in use away from the size prune.
+        queue.async { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path) }
+        return data
+    }
+
+    static func write(_ key: String, _ data: Data) {
+        queue.async {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: file(key), options: .atomic)
+        }
+    }
+
+    static func remove(_ key: String) {
+        queue.async { try? FileManager.default.removeItem(at: file(key)) }
+    }
+
+    /// Runs at launch: drop files older than 30 days, then the oldest files
+    /// until the folder is under 200 MB.
+    static func prune() {
+        queue.async {
+            let fm = FileManager.default
+            let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys) else { return }
+            let cutoff = Date().addingTimeInterval(-maxAge)
+            var kept: [(url: URL, date: Date, size: Int)] = []
+            var removed = 0
+            for f in files where f.pathExtension == "mp3" {
+                let v = try? f.resourceValues(forKeys: Set(keys))
+                let date = v?.contentModificationDate ?? Date()
+                if date < cutoff { try? fm.removeItem(at: f); removed += 1 }
+                else { kept.append((f, date, v?.fileSize ?? 0)) }
+            }
+            var total = kept.reduce(0) { $0 + $1.size }
+            for item in kept.sorted(by: { $0.date < $1.date }) where total > maxBytes {
+                try? fm.removeItem(at: item.url)
+                total -= item.size
+                removed += 1
+            }
+            let line = "cache prune: removed \(removed) of \(files.count) files, \(total / 1024) KB left"
+            Log.write(line)
+            Test.trace(line)
+        }
+    }
+}
+
 // MARK: - Reader: the queue of chunks and the audio player
 
 final class Reader: NSObject, AVAudioPlayerDelegate {
@@ -375,12 +522,23 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
     private(set) var chunks: [String] = []
     private(set) var index = 0
     private(set) var state: State = .idle
+    /// Bumped by every new read, so the panel knows when the text is new.
+    private(set) var readID = 0
+    /// Name of the app the text came from, when known.
+    private(set) var source: String?
+    /// All chunks joined with one space. The panel shows this text.
+    private(set) var transcript = ""
+    /// Where each chunk sits in `transcript` (UTF-16 units, as AppKit counts).
+    private(set) var chunkRanges: [NSRange] = []
+    /// Characters in all chunks before chunk i.
+    private var charsBefore: [Int] = []
+    private(set) var totalChars = 0
+    /// True when this read started at a saved position of the same text.
+    private(set) var resumed = false
 
     /// Called on the main thread when anything the panel shows has changed.
     var onChange: (() -> Void)?
     var onError: ((String) -> Void)?
-    /// Test hook: one line per state change.
-    var onLog: ((String) -> Void)?
 
     private var audio: [Int: Data] = [:]
     private var inFlight: [Int: () -> Void] = [:]
@@ -390,31 +548,66 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
     /// compares its own value with this one and drops itself.
     private var generation = 0
     private var apiKey = ""
+    private var textHash = ""
+    /// Where in the next chunk to start (0 to 1). Set by a click on a word or
+    /// a slider move, and used when the audio of that chunk is ready.
+    private var pendingFraction: Double?
+
+    // Speaking speed, learned from the audio that arrived: characters per
+    // second at 1x. The "min left" label needs it.
+    private var measured: Set<Int> = []
+    private var measuredChars = 0.0
+    private var measuredSeconds = 0.0
 
     var hasContent: Bool { !chunks.isEmpty }
     var currentText: String { chunks.indices.contains(index) ? chunks[index] : "" }
 
-    func start(text: String, apiKey: String) -> Bool {
+    func start(text: String, apiKey: String, source: String? = nil) -> Bool {
         let parts = TextChunker.chunks(from: text)
         guard !parts.isEmpty else { return false }
         reset()
+        readID += 1
         self.apiKey = apiKey
+        self.source = source
         chunks = parts
-        index = 0
+        var location = 0
+        for p in parts {
+            let n = (p as NSString).length
+            chunkRanges.append(NSRange(location: location, length: n))
+            charsBefore.append(totalChars)
+            totalChars += n
+            location += n + 1
+        }
+        transcript = parts.joined(separator: " ")
+        textHash = AudioCache.hash(parts.joined(separator: "\n"))
+        // The same text as last time starts at the chunk where it stopped.
+        if Prefs.resumeHash == textHash, (1..<parts.count).contains(Prefs.resumeIndex) {
+            index = Prefs.resumeIndex
+            resumed = true
+        }
+        saveResume()
         state = .loading
-        Log.write("read start chars \(text.count) chunks \(parts.count)")
-        fill()
+        Log.write("read start chars \(text.count) chunks \(parts.count) at \(index + 1)")
+        Test.trace("start chunks \(parts.count) chars \(totalChars) index \(index + 1) resumed \(resumed) source \(source ?? "none")")
         startWatchdog()
+        fill()
         onChange?()
         return true
     }
 
-    /// The voice changed in the menu: make the audio after this chunk again.
+    private func saveResume() {
+        Prefs.resumeHash = textHash
+        Prefs.resumeIndex = index
+    }
+
+    /// The voice changed: make the audio after this chunk again.
     func speakerChanged() {
-        guard hasContent else { return }
+        guard hasContent else { onChange?(); return }
         for (i, cancel) in inFlight where i != index { cancel(); inFlight[i] = nil }
         for i in audio.keys where i > index { audio[i] = nil }
+        Test.trace("voice \(Prefs.speaker), audio after chunk \(index + 1) dropped")
         fill()
+        onChange?()
     }
 
     // When the output device changes (AirPods connect or go away), the
@@ -439,13 +632,19 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         Log.write("player stalled at \(String(format: "%.1f", position)) s, restarting")
         p.delegate = nil
         p.stop()
-        guard let fresh = try? AVAudioPlayer(data: data) else { return }
-        fresh.delegate = self
-        fresh.enableRate = true
-        fresh.rate = Prefs.rate
+        guard let fresh = makePlayer(data) else { return }
         fresh.currentTime = min(position, max(fresh.duration - 0.05, 0))
         fresh.play()
         player = fresh
+    }
+
+    private func makePlayer(_ data: Data) -> AVAudioPlayer? {
+        guard let p = try? AVAudioPlayer(data: data) else { return nil }
+        p.delegate = self
+        p.enableRate = true
+        p.rate = Prefs.rate
+        if Test.mute { p.volume = 0 }
+        return p
     }
 
     func stop() {
@@ -461,9 +660,17 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         inFlight.removeAll()
         audio.removeAll()
         failed.removeAll()
+        measured.removeAll()
         player?.stop()
         player = nil
+        pendingFraction = nil
         chunks = []
+        chunkRanges = []
+        charsBefore = []
+        totalChars = 0
+        transcript = ""
+        source = nil
+        resumed = false
         index = 0
         state = .idle
     }
@@ -482,11 +689,11 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
                 failed.remove(index)
                 state = .loading
                 fill()
-                playIfReady()
             }
         case .loading, .idle:
             break
         }
+        Test.trace("state \(state)")
         onChange?()
     }
 
@@ -495,22 +702,58 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         let target = min(max(index + delta, 0), chunks.count - 1)
         // Back on the first chunk, or any step to the same chunk, plays it
         // again from its first word.
+        pendingFraction = nil
         jump(to: target)
+    }
+
+    func startOver() {
+        guard hasContent else { return }
+        Test.trace("start over")
+        pendingFraction = nil
+        jump(to: 0)
+    }
+
+    /// Play chunk `chunk` from `fraction` (0 to 1) of its length.
+    func seek(chunk: Int, fraction: Double) {
+        guard hasContent else { return }
+        let target = min(max(chunk, 0), chunks.count - 1)
+        // Never land on the very end: the chunk would end at once.
+        let f = min(max(fraction, 0), 0.98)
+        Test.trace("seek chunk \(target + 1) fraction \(String(format: "%.3f", f))")
+        if target == index, let p = player {
+            p.currentTime = f * p.duration
+            if state == .paused { p.play(); state = .playing }
+            onChange?()
+            return
+        }
+        pendingFraction = f > 0.005 ? f : nil
+        jump(to: target)
+    }
+
+    /// Play from `progress` (0 to 1) of the whole text, counted in characters.
+    func seek(progress: Double) {
+        guard hasContent, totalChars > 0 else { return }
+        let target = min(max(progress, 0), 1) * Double(totalChars)
+        var chunk = chunks.count - 1
+        for i in chunks.indices where Double(charsBefore[i] + chunkRanges[i].length) > target { chunk = i; break }
+        let length = Double(max(chunkRanges[chunk].length, 1))
+        seek(chunk: chunk, fraction: (target - Double(charsBefore[chunk])) / length)
     }
 
     private func jump(to target: Int) {
         player?.stop()
         player = nil
         index = target
+        saveResume()
         failed.remove(target)
         state = .loading
         // Requests far from the new position only waste calls.
-        for (i, cancel) in inFlight where i < target || i > target + Config.prefetchAhead {
+        for (i, cancel) in inFlight where i < target || i > target + aheadCount {
             cancel()
             inFlight[i] = nil
         }
+        trimMemory()
         fill()
-        playIfReady()
         onChange?()
     }
 
@@ -520,29 +763,73 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         onChange?()
     }
 
-    /// Start requests for the current chunk and the next few.
+    // MARK: Position, for the slider, the labels and the word highlight
+
+    /// How far the player is into the current chunk, 0 to 1. Nil when no
+    /// audio is loaded.
+    var playbackFraction: Double? {
+        guard let p = player, p.duration > 0 else { return nil }
+        return min(max(p.currentTime / p.duration, 0), 1)
+    }
+
+    /// Progress through the whole text by characters, 0 to 1.
+    var progress: Double {
+        guard totalChars > 0, chunkRanges.indices.contains(index) else { return 0 }
+        let f = playbackFraction ?? pendingFraction ?? 0
+        return min((Double(charsBefore[index]) + f * Double(chunkRanges[index].length)) / Double(totalChars), 1)
+    }
+
+    var charsPerSecond: Double {
+        measuredSeconds > 5 ? measuredChars / measuredSeconds : Prefs.charsPerSecond
+    }
+
+    var remainingSeconds: Double {
+        Double(totalChars) * (1 - progress) / (charsPerSecond * Double(Prefs.rate))
+    }
+
+    // MARK: Audio: disk, network, play
+
+    /// "Prepare audio on open" off means: fetch only the chunk needed now.
+    private var aheadCount: Int { Prefs.prepare ? Config.prefetchAhead : 0 }
+
+    /// Get audio for the current chunk and the next few, then play when the
+    /// current chunk is ready.
     private func fill() {
         guard hasContent else { return }
-        let last = min(index + Config.prefetchAhead, chunks.count - 1)
-        guard index <= last else { return }
+        let last = min(index + aheadCount, chunks.count - 1)
         for i in index...last {
-            if inFlight.count >= Config.maxParallelRequests { break }
             if audio[i] != nil || inFlight[i] != nil || failed.contains(i) { continue }
+            if loadFromDisk(i) { continue }
+            if inFlight.count >= Config.maxParallelRequests { break }
             request(i)
         }
+        playIfReady()
+    }
+
+    private func loadFromDisk(_ i: Int) -> Bool {
+        guard Prefs.saveAudio,
+              let data = AudioCache.read(AudioCache.key(text: chunks[i], speaker: Prefs.speaker)) else { return false }
+        audio[i] = data
+        Log.write("chunk \(i + 1) from disk")
+        Test.trace("cache hit chunk \(i + 1) bytes \(data.count)")
+        return true
     }
 
     private func request(_ i: Int) {
         let gen = generation
-        inFlight[i] = SarvamTTS.synthesize(chunks[i], apiKey: apiKey, speaker: Prefs.speaker) { [weak self] result in
+        let text = chunks[i]
+        let speaker = Prefs.speaker
+        Test.trace("fetch chunk \(i + 1) chars \(chunkRanges[i].length)")
+        inFlight[i] = SarvamTTS.synthesize(text, apiKey: apiKey, speaker: speaker) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self, gen == self.generation else { return }
                 self.inFlight[i] = nil
                 switch result {
                 case .success(let data):
+                    Test.trace("fetched chunk \(i + 1) bytes \(data.count)")
                     self.audio[i] = data
-                    self.trimCache()
-                    if i == self.index { self.playIfReady() }
+                    if Prefs.saveAudio { AudioCache.write(AudioCache.key(text: text, speaker: speaker), data) }
+                    self.trimMemory()
                 case .failure(let err):
                     Log.write("chunk \(i + 1) failed")
                     self.failed.insert(i)
@@ -559,30 +846,37 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    /// Keep audio for a few chunks behind, so Back is instant, and drop the rest.
-    private func trimCache() {
-        for i in audio.keys where i < index - 3 { audio[i] = nil }
+    /// Keep audio for a few chunks behind, so Back is instant, and for the
+    /// chunks fetched ahead. Drop the rest.
+    private func trimMemory() {
+        for i in audio.keys where i < index - 3 || i > index + Config.prefetchAhead + 2 { audio[i] = nil }
     }
 
     private func playIfReady() {
         guard state == .loading, let data = audio[index] else { return }
-        onLog?("play \(index + 1)/\(chunks.count) bytes \(data.count)")
-        do {
-            let p = try AVAudioPlayer(data: data)
-            p.delegate = self
-            p.enableRate = true
-            p.rate = Prefs.rate
-            p.prepareToPlay()
-            p.play()
-            player = p
-            state = .playing
-        } catch {
+        guard let p = makePlayer(data) else {
             // Bad audio bytes: drop them, so Play fetches this part again.
             audio[index] = nil
+            AudioCache.remove(AudioCache.key(text: chunks[index], speaker: Prefs.speaker))
             state = .paused
             Log.write("chunk \(index + 1) audio did not decode")
             onError?("Could not play the audio for this part. Press Play to try again.")
+            onChange?()
+            return
         }
+        if !measured.contains(index), p.duration > 0.3 {
+            measured.insert(index)
+            measuredChars += Double(chunkRanges[index].length)
+            measuredSeconds += p.duration
+            if measuredSeconds > 5 { Prefs.charsPerSecond = min(max(measuredChars / measuredSeconds, 8), 25) }
+        }
+        p.prepareToPlay()
+        if let f = pendingFraction { p.currentTime = f * p.duration }
+        pendingFraction = nil
+        p.play()
+        player = p
+        state = .playing
+        Test.trace("play \(index + 1)/\(chunks.count) bytes \(data.count) duration \(String(format: "%.2f", p.duration)) from \(String(format: "%.2f", p.currentTime)) cps \(String(format: "%.1f", charsPerSecond))")
         onChange?()
     }
 
@@ -591,14 +885,16 @@ final class Reader: NSObject, AVAudioPlayerDelegate {
         player = nil
         if index + 1 < chunks.count {
             index += 1
+            saveResume()
             state = .loading
             // A chunk that failed while it was fetched ahead gets a new try now.
             failed.remove(index)
             fill()
-            playIfReady()
             onChange?()
         } else {
-            onLog?("finished")
+            Test.trace("finished")
+            // The text was heard to the end, so the next read starts at the top.
+            Prefs.resumeIndex = 0
             stop()
         }
     }
@@ -744,23 +1040,67 @@ enum Selection {
     private static var busy = false
 
     /// Gives the selected text of the frontmost app, or nil when no way worked.
-    static func read(completion: @escaping (String?) -> Void) {
+    /// The second value is the name of the app the text came from.
+    static func read(completion: @escaping (String?, String?) -> Void) {
         // A second hotkey press while the first is still at work is dropped.
         guard !busy else { return }
         let front = NSWorkspace.shared.frontmostApplication
         let name = front?.localizedName ?? "?"
+        let own = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let source = own ? nil : front?.localizedName
         if let text = viaAccessibility() {
             Log.write("selection from \(name): accessibility, \(text.count) chars")
-            return completion(text)
+            return completion(text, source)
         }
         busy = true
-        let own = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         viaCopy(pid: own ? nil : front?.processIdentifier) { text, way in
             busy = false
             Log.write("selection from \(name): \(way), \(text.map { "\($0.count) chars" } ?? "nothing")")
-            completion(text)
+            completion(text, source)
         }
     }
+}
+
+// MARK: - Colours
+
+enum Theme {
+    static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
+    }
+
+    static func hex(_ v: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
+                blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+    }
+
+    /// The one accent colour of the player.
+    static let accent = dynamic(light: hex(0x4B2FA8), dark: hex(0xA996F2))
+    /// The glyph on top of the accent colour.
+    static let onAccent = dynamic(light: .white, dark: hex(0x1B1240))
+}
+
+/// A highlight colour pair: a light tone for the sentence that plays and a
+/// stronger tone for the word. Both are see-through, so the normal text
+/// colour stays readable on top in light and dark appearance.
+struct Palette {
+    let name: String
+    let base: NSColor
+    let sentence: NSColor
+    let word: NSColor
+
+    init(_ name: String, _ rgb: UInt32) {
+        self.name = name
+        let c = Theme.hex(rgb)
+        base = c
+        sentence = Theme.dynamic(light: c.withAlphaComponent(0.20), dark: c.withAlphaComponent(0.28))
+        word = Theme.dynamic(light: c.withAlphaComponent(0.50), dark: c.withAlphaComponent(0.58))
+    }
+
+    static let all = [
+        Palette("Purple", 0x7C5CE0), Palette("Blue", 0x3B82F6), Palette("Green", 0x22A565),
+        Palette("Yellow", 0xE3B000), Palette("Orange", 0xF08A24), Palette("Pink", 0xE8589A),
+    ]
+    static var current: Palette { all[min(max(Prefs.palette, 0), all.count - 1)] }
 }
 
 // MARK: - The floating player panel
@@ -770,6 +1110,114 @@ enum Selection {
 final class PlayerPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+// The panel is never the key window. A control in a window that is not key
+// drops the first click unless it says it wants it, so each control used in
+// the panel says so.
+final class PanelPopUp: NSPopUpButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+// macOS draws its own switch and slider grey in a window that is not key,
+// so "on" and "off" look the same. These two small controls draw themselves
+// and keep the accent colour.
+
+final class PanelSwitch: NSControl {
+    var isOn = false { didSet { needsDisplay = true } }
+
+    convenience init(label: String, target: AnyObject, action: Selector) {
+        self.init(frame: .zero)
+        self.target = target
+        self.action = action
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 30).isActive = true
+        heightAnchor.constraint(equalToConstant: 18).isActive = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.checkBox)
+        setAccessibilityLabel(label)
+    }
+
+    override func accessibilityValue() -> Any? { isOn ? 1 : 0 }
+    override func accessibilityPerformPress() -> Bool { toggle(); return true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    private func toggle() {
+        guard isEnabled else { return }
+        isOn.toggle()
+        sendAction(action, to: target)
+    }
+
+    // The switch changes on mouse down, so it answers at once.
+    override func mouseDown(with event: NSEvent) { toggle() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let alpha: CGFloat = isEnabled ? 1 : 0.4
+        (isOn ? Theme.accent : NSColor.labelColor.withAlphaComponent(0.22)).withAlphaComponent(isOn ? alpha : 0.22 * alpha).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+        let d = bounds.height - 4
+        let knob = NSRect(x: isOn ? bounds.maxX - d - 2 : 2, y: 2, width: d, height: d)
+        NSColor.white.withAlphaComponent(alpha).setFill()
+        NSBezierPath(ovalIn: knob).fill()
+    }
+}
+
+final class PanelSlider: NSControl {
+    /// 0 to 1.
+    var value: Double = 0 { didSet { if abs(value - oldValue) > 0.0005 { needsDisplay = true } } }
+    /// True while the mouse holds the knob.
+    private(set) var isHeld = false
+    /// Called for each step of a drag, then once when the mouse lets go.
+    var onDrag: ((Double) -> Void)?
+    var onRelease: ((Double) -> Void)?
+
+    convenience init(label: String) {
+        self.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 16).isActive = true
+        toolTip = label
+        setAccessibilityElement(true)
+        setAccessibilityRole(.slider)
+        setAccessibilityLabel(label)
+    }
+
+    override func accessibilityValue() -> Any? { "\(Int(value * 100)) percent" }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    private let knob: CGFloat = 12
+
+    private func value(at event: NSEvent) -> Double {
+        let x = convert(event.locationInWindow, from: nil).x
+        return Double(min(max((x - knob / 2) / max(bounds.width - knob, 1), 0), 1))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isHeld = true
+        value = value(at: event)
+        onDrag?(value)
+        display()
+        while let e = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            value = value(at: e)
+            if e.type == .leftMouseUp { break }
+            onDrag?(value)
+            display()
+        }
+        isHeld = false
+        onRelease?(value)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = NSRect(x: knob / 2, y: bounds.midY - 2, width: bounds.width - knob, height: 4)
+        NSColor.labelColor.withAlphaComponent(0.15).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
+        let x = track.minX + track.width * CGFloat(value)
+        Theme.accent.setFill()
+        NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: x - track.minX, height: 4), xRadius: 2, yRadius: 2).fill()
+        let d = isHeld ? knob + 2 : knob
+        NSBezierPath(ovalIn: NSRect(x: x - d / 2, y: bounds.midY - d / 2, width: d, height: d)).fill()
+    }
 }
 
 final class IconButton: NSButton {
@@ -796,6 +1244,8 @@ final class IconButton: NSButton {
         image = NSImage(systemSymbolName: name, accessibilityDescription: toolTip)?.withSymbolConfiguration(cfg)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     // Press feedback: the button dims for as long as the mouse is down.
     override func mouseDown(with event: NSEvent) {
         layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
@@ -804,21 +1254,228 @@ final class IconButton: NSButton {
     }
 }
 
+/// A button with a filled, rounded background: the round play button and the
+/// wide "Start over" button.
+final class FilledButton: NSButton {
+    private var fill: NSColor = .clear
+
+    convenience init(title: String = "", tip: String, fill: NSColor, tint: NSColor, radius: CGFloat,
+                     target: AnyObject, action: Selector) {
+        self.init(frame: .zero)
+        self.target = target
+        self.action = action
+        self.fill = fill
+        self.title = title
+        isBordered = false
+        bezelStyle = .regularSquare
+        imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        font = .systemFont(ofSize: 13, weight: .medium)
+        toolTip = tip
+        setAccessibilityLabel(title.isEmpty ? tip : title)
+        contentTintColor = tint
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = radius
+        applyFill()
+    }
+
+    func setSymbol(_ name: String, size: CGFloat) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+        image = NSImage(systemSymbolName: name, accessibilityDescription: toolTip)?.withSymbolConfiguration(cfg)
+    }
+
+    // A layer colour is fixed when it is set, so set it again when the Mac
+    // changes between light and dark.
+    private func applyFill() {
+        effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = fill.cgColor }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyFill()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // Press feedback: the button dims for as long as the mouse is down.
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        alphaValue = 0.7
+        super.mouseDown(with: event)
+        alphaValue = 1
+    }
+}
+
+/// One round colour choice. The left half shows the light tone and the right
+/// half the strong tone.
+final class SwatchButton: NSButton {
+    private var palette = Palette.all[0]
+    var chosen = false { didSet { needsDisplay = true } }
+    private var pressed = false
+
+    convenience init(palette: Palette, index: Int, target: AnyObject, action: Selector) {
+        self.init(frame: .zero)
+        self.palette = palette
+        self.target = target
+        self.action = action
+        tag = index
+        title = ""
+        isBordered = false
+        toolTip = palette.name
+        setAccessibilityLabel("\(palette.name) highlight")
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 30).isActive = true
+        heightAnchor.constraint(equalToConstant: 30).isActive = true
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let circle = NSBezierPath(ovalIn: bounds.insetBy(dx: 5, dy: 5))
+        NSGraphicsContext.saveGraphicsState()
+        circle.addClip()
+        palette.base.withAlphaComponent(0.38).setFill()
+        bounds.fill()
+        palette.base.setFill()
+        NSRect(x: bounds.midX, y: 0, width: bounds.width / 2, height: bounds.height).fill()
+        if pressed {
+            NSColor.black.withAlphaComponent(0.2).setFill()
+            bounds.fill(using: .sourceOver)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        if chosen {
+            let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 1.5, dy: 1.5))
+            ring.lineWidth = 1.5
+            Theme.accent.setStroke()
+            ring.stroke()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        display()
+        super.mouseDown(with: event)
+        pressed = false
+        needsDisplay = true
+    }
+}
+
+/// A small label on a tone of the chosen colour.
+final class Chip: NSView {
+    var fill: NSColor = .clear { didSet { needsDisplay = true } }
+    private let label = NSTextField(labelWithString: "")
+
+    convenience init(_ text: String) {
+        self.init(frame: .zero)
+        label.stringValue = text
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .labelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+        ])
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        fill.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+}
+
+/// The text of the read. A click on a word reports the character under it.
+final class TranscriptView: NSTextView {
+    var onClick: ((Int) -> Void)?
+    private var downPoint: NSPoint?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // A drag on the text must not move the panel.
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    // The text is not selectable. A press and a release at one place is a
+    // click on a word.
+    override func mouseDown(with event: NSEvent) { downPoint = event.locationInWindow }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { downPoint = nil }
+        guard let down = downPoint else { return }
+        let up = event.locationInWindow
+        guard abs(up.x - down.x) < 4, abs(up.y - down.y) < 4, let i = characterIndex(at: up) else { return }
+        onClick?(i)
+    }
+
+    private func characterIndex(at windowPoint: NSPoint) -> Int? {
+        guard let lm = layoutManager, let tc = textContainer, lm.numberOfGlyphs > 0 else { return nil }
+        var p = convert(windowPoint, from: nil)
+        p.x -= textContainerOrigin.x
+        p.y -= textContainerOrigin.y
+        let glyph = lm.glyphIndex(for: p, in: tc)
+        // A click on empty space after the last line is not a click on a word.
+        let rect = lm.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: tc)
+        guard rect.insetBy(dx: -6, dy: -3).contains(p) else { return nil }
+        return lm.characterIndexForGlyph(at: glyph)
+    }
+
+    override func resetCursorRects() { addCursorRect(visibleRect, cursor: .pointingHand) }
+}
+
+final class TranscriptScroll: NSScrollView {
+    var onUserScroll: (() -> Void)?
+    override func scrollWheel(with event: NSEvent) {
+        onUserScroll?()
+        super.scrollWheel(with: event)
+    }
+}
+
 final class PlayerController {
+    private static let width: CGFloat = 380
+    private static let inner: CGFloat = 348
+
     private let reader: Reader
     private let panel: PlayerPanel
-    private let textLabel = NSTextField(wrappingLabelWithString: "")
-    private let countLabel = NSTextField(labelWithString: "")
+    private let titleLabel = NSTextField(labelWithString: "Boyle")
     private let messageLabel = NSTextField(wrappingLabelWithString: "")
-    private var playButton: IconButton!
+    private let scroll = TranscriptScroll()
+    private var textView: TranscriptView!
+    private let slider = PanelSlider(label: "Position in the text")
+    private let percentLabel = NSTextField(labelWithString: "0%")
+    private let leftLabel = NSTextField(labelWithString: "")
+    private var labelsRow: NSView!
+    private var controlsRow: NSView!
+    private var settingsBox: NSStackView!
+    private var playButton: FilledButton!
     private var rateButton: NSButton!
+    private var settingsButton: IconButton!
+    private let voicePopUp = PanelPopUp(frame: .zero, pullsDown: false)
+    private var switches: [(key: String, control: PanelSwitch)] = []
+    private var swatches: [SwatchButton] = []
+    private let sentenceChip = Chip("Sentence")
+    private let wordChip = Chip("Current word")
     private let spinner = NSProgressIndicator()
     private var hideMessageWork: DispatchWorkItem?
     private var placed = false
+    private var settingsOpen = Test.args.contains("--settings-open")
+
+    // What the transcript shows now. The highlight changes only when one of
+    // these changes, so a tick that finds the same word costs almost nothing.
+    private var shownRead = -1
+    private var shownChunk = -1
+    private var shownWord = -1
+    private var shownPalette = -1
+    private var words: [NSRange] = []
+    private var tick: Timer?
+    /// The user scrolled the text by hand. Follow waits for the next sentence.
+    private var followPaused = false
+    /// Where a scroll glide is going, while it runs.
+    private var glideTarget: CGFloat?
 
     init(reader: Reader) {
         self.reader = reader
-        panel = PlayerPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 132),
+        panel = PlayerPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 220),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.level = .floating
         panel.isFloatingPanel = true
@@ -831,6 +1488,28 @@ final class PlayerController {
         buildViews()
     }
 
+    // MARK: Build
+
+    private func smallLabel(_ text: String) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: 11, weight: .medium)
+        l.textColor = .secondaryLabelColor
+        return l
+    }
+
+    private func spacer() -> NSView {
+        let v = NSView()
+        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return v
+    }
+
+    private func row(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
+        let r = NSStackView(views: views)
+        r.spacing = spacing
+        r.alignment = .centerY
+        return r
+    }
+
     private func buildViews() {
         let blur = NSVisualEffectView()
         blur.material = .hudWindow
@@ -841,78 +1520,425 @@ final class PlayerController {
         blur.layer?.masksToBounds = true
         panel.contentView = blur
 
-        textLabel.font = .systemFont(ofSize: 13)
-        textLabel.textColor = .labelColor
-        textLabel.maximumNumberOfLines = 3
-        textLabel.lineBreakMode = .byWordWrapping
-        textLabel.cell?.truncatesLastVisibleLine = true
-        textLabel.preferredMaxLayoutWidth = 332
-        messageLabel.preferredMaxLayoutWidth = 332
-        textLabel.isSelectable = false
+        // Header: icon, where the text came from, close.
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+        icon.contentTintColor = Theme.accent
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let close = IconButton(symbol: "xmark", tip: "Stop and close", size: 11, target: self, action: #selector(closeTapped))
+        close.contentTintColor = .secondaryLabelColor
+        let header = row([icon, titleLabel, spacer(), close])
+
+        buildTranscript()
 
         messageLabel.font = .systemFont(ofSize: 12)
         messageLabel.textColor = .systemOrange
         messageLabel.maximumNumberOfLines = 3
+        messageLabel.preferredMaxLayoutWidth = Self.inner
         messageLabel.isHidden = true
 
-        countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        countLabel.textColor = .secondaryLabelColor
+        // The label follows the drag. The seek waits for the mouse to let
+        // go: a seek on every drag step would start and cancel a network
+        // call each time.
+        slider.onDrag = { [weak self] value in self?.percentLabel.stringValue = "\(Int(value * 100))%" }
+        slider.onRelease = { [weak self] value in
+            self?.followPaused = false
+            self?.reader.seek(progress: value)
+        }
 
-        let back = IconButton(symbol: "backward.end.fill", tip: "Back one sentence", size: 12, target: self, action: #selector(backTapped))
-        playButton = IconButton(symbol: "pause.fill", tip: "Pause", size: 16, target: self, action: #selector(playTapped))
-        let forward = IconButton(symbol: "forward.end.fill", tip: "Forward one sentence", size: 12, target: self, action: #selector(forwardTapped))
-        let close = IconButton(symbol: "xmark", tip: "Stop and close", size: 11, target: self, action: #selector(closeTapped))
-        close.contentTintColor = .secondaryLabelColor
+        for l in [percentLabel, leftLabel] {
+            l.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            l.textColor = .secondaryLabelColor
+        }
+        labelsRow = row([percentLabel, spacer(), leftLabel])
 
+        buildControls()
+        buildSettings()
+
+        let column = NSStackView(views: [header, scroll, messageLabel, slider, labelsRow, controlsRow, settingsBox])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 8
+        column.setCustomSpacing(2, after: slider)
+        column.setCustomSpacing(4, after: labelsRow)
+        column.setCustomSpacing(10, after: controlsRow)
+        column.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 12, right: 16)
+        column.translatesAutoresizingMaskIntoConstraints = false
+        blur.addSubview(column)
+        var constraints = [
+            column.leadingAnchor.constraint(equalTo: blur.leadingAnchor),
+            column.trailingAnchor.constraint(equalTo: blur.trailingAnchor),
+            column.topAnchor.constraint(equalTo: blur.topAnchor),
+            column.bottomAnchor.constraint(equalTo: blur.bottomAnchor),
+            blur.widthAnchor.constraint(equalToConstant: Self.width),
+            scroll.heightAnchor.constraint(equalToConstant: 112),
+        ]
+        for v in column.arrangedSubviews {
+            constraints.append(v.widthAnchor.constraint(equalToConstant: Self.inner))
+        }
+        NSLayoutConstraint.activate(constraints)
+    }
+
+    private func buildTranscript() {
+        // TextKit 1 on purpose: the highlight uses the layout manager's
+        // temporary attributes, which change colour without a text edit.
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: Self.inner, height: .greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        container.lineFragmentPadding = 2
+        layout.addTextContainer(container)
+        textView = TranscriptView(frame: NSRect(x: 0, y: 0, width: Self.inner, height: 112), textContainer: container)
+        textView.isEditable = false
+        textView.isSelectable = false
+        textView.drawsBackground = false
+        textView.textContainerInset = NSSize(width: 0, height: 3)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 112)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.setAccessibilityLabel("Text that Boyle reads")
+        textView.toolTip = "Click a word to play from there"
+        textView.onClick = { [weak self] i in self?.wordClicked(at: i) }
+
+        scroll.documentView = textView
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.onUserScroll = { [weak self] in self?.followPaused = true }
+    }
+
+    private func buildControls() {
         rateButton = NSButton(title: "", target: self, action: #selector(rateTapped))
         rateButton.isBordered = false
         rateButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         rateButton.contentTintColor = .secondaryLabelColor
         rateButton.toolTip = "Change speed"
-        rateButton.translatesAutoresizingMaskIntoConstraints = false
-        rateButton.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        rateButton.setAccessibilityLabel("Change speed")
+        rateButton.alignment = .left
+
+        let back = IconButton(symbol: "backward.end.fill", tip: "Back one sentence", size: 13, target: self, action: #selector(backTapped))
+        let forward = IconButton(symbol: "forward.end.fill", tip: "Forward one sentence", size: 13, target: self, action: #selector(forwardTapped))
+        playButton = FilledButton(tip: "Pause", fill: Theme.accent, tint: Theme.onAccent, radius: 20,
+                                  target: self, action: #selector(playTapped))
+        playButton.setSymbol("pause.fill", size: 15)
+        settingsButton = IconButton(symbol: "slider.horizontal.3", tip: "Show settings", size: 13, target: self, action: #selector(settingsTapped))
 
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        spinner.translatesAutoresizingMaskIntoConstraints = false
 
-        let controls = NSStackView(views: [back, playButton, forward, spinner])
-        controls.spacing = 4
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let bottom = NSStackView(views: [controls, spacer, countLabel, rateButton, close])
-        bottom.spacing = 8
-        bottom.alignment = .centerY
-
-        let column = NSStackView(views: [textLabel, messageLabel, bottom])
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 10
-        column.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 10, right: 12)
-        column.translatesAutoresizingMaskIntoConstraints = false
-        blur.addSubview(column)
+        let center = row([back, playButton, forward], spacing: 14)
+        let bar = NSView()
+        for v in [rateButton!, spinner, center, settingsButton!] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            bar.addSubview(v)
+        }
         NSLayoutConstraint.activate([
-            column.leadingAnchor.constraint(equalTo: blur.leadingAnchor),
-            column.trailingAnchor.constraint(equalTo: blur.trailingAnchor),
-            column.topAnchor.constraint(equalTo: blur.topAnchor),
-            column.bottomAnchor.constraint(equalTo: blur.bottomAnchor),
-            blur.widthAnchor.constraint(equalToConstant: 360),
-            bottom.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -28),
-            textLabel.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -28),
-            messageLabel.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -28),
+            bar.heightAnchor.constraint(equalToConstant: 42),
+            playButton.widthAnchor.constraint(equalToConstant: 40),
+            playButton.heightAnchor.constraint(equalToConstant: 40),
+            rateButton.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
+            rateButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            rateButton.widthAnchor.constraint(equalToConstant: 46),
+            spinner.leadingAnchor.constraint(equalTo: rateButton.trailingAnchor, constant: 6),
+            spinner.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            // The play button sits in the middle of the panel, whatever the
+            // widths of the items at the two ends.
+            center.centerXAnchor.constraint(equalTo: bar.centerXAnchor),
+            center.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            settingsButton.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: 6),
+            settingsButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
         ])
+        controlsRow = bar
     }
+
+    private func buildSettings() {
+        let line = NSBox()
+        line.boxType = .separator
+
+        for s in Config.speakers { voicePopUp.addItem(withTitle: s.name) }
+        voicePopUp.target = self
+        voicePopUp.action = #selector(voicePicked)
+        voicePopUp.setAccessibilityLabel("Reading voice")
+
+        func switchRow(_ title: String, _ key: String) -> NSView {
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 13)
+            let sw = PanelSwitch(label: title, target: self, action: #selector(switchChanged(_:)))
+            switches.append((key, sw))
+            return row([label, spacer(), sw])
+        }
+        let rows = [
+            switchRow("Follow as I listen", "follow"),
+            switchRow("Keep reading line centered", "centered"),
+            switchRow("Prepare audio on open", "prepare"),
+            switchRow("Save audio for faster resume", "saveAudio"),
+        ]
+
+        let reset = NSButton(title: "Reset", target: self, action: #selector(resetColors))
+        reset.isBordered = false
+        reset.font = .systemFont(ofSize: 11, weight: .medium)
+        reset.contentTintColor = Theme.accent
+        reset.toolTip = "Go back to purple"
+        let colorsHeader = row([smallLabel("Highlight colors"), spacer(), reset])
+
+        swatches = Palette.all.enumerated().map {
+            SwatchButton(palette: $0.element, index: $0.offset, target: self, action: #selector(swatchTapped(_:)))
+        }
+        let swatchRow = row(swatches + [spacer()], spacing: 6)
+        let chips = row([sentenceChip, wordChip, spacer()])
+
+        let startOver = FilledButton(title: "Start over", tip: "Play from the first sentence",
+                                     fill: NSColor.labelColor.withAlphaComponent(0.08), tint: .labelColor, radius: 8,
+                                     target: self, action: #selector(startOverTapped))
+        startOver.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        let hint = NSTextField(labelWithString: "Click a word in the text to play from there.")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+
+        let views: [NSView] = [line, smallLabel("Reading voice"), voicePopUp] + rows
+            + [colorsHeader, swatchRow, chips, startOver, hint]
+        settingsBox = NSStackView(views: views)
+        settingsBox.orientation = .vertical
+        settingsBox.alignment = .leading
+        settingsBox.spacing = 8
+        settingsBox.setCustomSpacing(12, after: line)
+        settingsBox.setCustomSpacing(4, after: settingsBox.arrangedSubviews[1])
+        settingsBox.setCustomSpacing(12, after: voicePopUp)
+        settingsBox.setCustomSpacing(14, after: rows[3])
+        settingsBox.setCustomSpacing(2, after: colorsHeader)
+        settingsBox.setCustomSpacing(14, after: chips)
+        settingsBox.setCustomSpacing(6, after: startOver)
+        for v in views where !(v === swatchRow) {
+            v.widthAnchor.constraint(equalTo: settingsBox.widthAnchor).isActive = true
+        }
+        // The swatches have a 5 pt clear edge. Pull the row left so the
+        // colour circles line up with the labels.
+        swatchRow.edgeInsets = NSEdgeInsets(top: 0, left: -5, bottom: 0, right: 0)
+        swatchRow.widthAnchor.constraint(equalTo: settingsBox.widthAnchor).isActive = true
+    }
+
+    // MARK: Actions
 
     @objc private func backTapped() { reader.step(-1) }
     @objc private func forwardTapped() { reader.step(1) }
     @objc private func playTapped() { reader.togglePause() }
     @objc private func closeTapped() { reader.stop() }
+    @objc private func startOverTapped() { reader.startOver() }
     @objc private func rateTapped() {
         let rates = Config.rates
         let i = rates.firstIndex(where: { abs($0 - Prefs.rate) < 0.01 }) ?? 1
         reader.setRate(rates[(i + 1) % rates.count])
     }
+
+    @objc private func settingsTapped() { toggleSettings() }
+
+    func toggleSettings() {
+        settingsOpen.toggle()
+        Test.trace("settings \(settingsOpen ? "open" : "closed")")
+        refresh()
+    }
+
+    @objc private func voicePicked() {
+        let i = voicePopUp.indexOfSelectedItem
+        guard Config.speakers.indices.contains(i), Config.speakers[i].id != Prefs.speaker else { return }
+        Prefs.speaker = Config.speakers[i].id
+        reader.speakerChanged()
+    }
+
+    @objc private func switchChanged(_ sender: PanelSwitch) {
+        guard let key = switches.first(where: { $0.control === sender })?.key else { return }
+        setOption(key, sender.isOn)
+    }
+
+    func setOption(_ key: String, _ on: Bool) {
+        switch key {
+        case "follow": Prefs.follow = on
+        case "centered": Prefs.centered = on
+        case "prepare": Prefs.prepare = on
+        default: Prefs.saveAudio = on
+        }
+        Test.trace("option \(key) \(on ? "on" : "off")")
+        followPaused = false
+        refresh()
+        followScroll(sentenceChanged: true)
+    }
+
+    @objc private func swatchTapped(_ sender: SwatchButton) { setPalette(sender.tag) }
+    @objc private func resetColors() { setPalette(0) }
+
+    func setPalette(_ i: Int) {
+        Prefs.palette = i
+        Test.trace("palette \(Palette.current.name)")
+        refresh()
+    }
+
+    private func wordClicked(at character: Int) {
+        guard let chunk = reader.chunkRanges.firstIndex(where: { NSLocationInRange(character, $0) }) else { return }
+        let range = reader.chunkRanges[chunk]
+        let local = character - range.location
+        let list = Self.wordRanges(in: reader.chunks[chunk])
+        guard let word = list.last(where: { $0.location <= local }) ?? list.first else { return }
+        Test.trace("click character \(character) is chunk \(chunk + 1) word \((list.firstIndex(of: word) ?? 0) + 1)/\(list.count)")
+        followPaused = false
+        // Half a character past the word start, so rounding cannot land on
+        // the word before.
+        reader.seek(chunk: chunk, fraction: (Double(word.location) + 0.5) / Double(max(range.length, 1)))
+    }
+
+    // MARK: Transcript and highlight
+
+    static func wordRanges(in text: String) -> [NSRange] {
+        var out: [NSRange] = []
+        let ns = text as NSString
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: [.byWords, .substringNotRequired]) { _, r, _, _ in
+            out.append(r)
+        }
+        return out
+    }
+
+    private func loadTranscript() {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3
+        textView.textStorage?.setAttributedString(NSAttributedString(string: reader.transcript, attributes: [
+            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor, .paragraphStyle: style,
+        ]))
+        if let tc = textView.textContainer { textView.layoutManager?.ensureLayout(for: tc) }
+        textView.sizeToFit()
+        shownRead = reader.readID
+        shownChunk = -1
+        followPaused = false
+        scroll.contentView.setBoundsOrigin(.zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    /// Paint the sentence tone on the chunk that plays.
+    private func showChunk() {
+        guard let lm = textView.layoutManager, reader.chunkRanges.indices.contains(reader.index) else { return }
+        let sentenceChanged = shownChunk != reader.index
+        lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: textView.textStorage?.length ?? 0))
+        lm.addTemporaryAttribute(.backgroundColor, value: Palette.current.sentence, forCharacterRange: reader.chunkRanges[reader.index])
+        words = Self.wordRanges(in: reader.currentText)
+        shownChunk = reader.index
+        shownPalette = Prefs.palette
+        shownWord = -1
+        if sentenceChanged {
+            // A new sentence takes the view back from a hand scroll.
+            followPaused = false
+            followScroll(sentenceChanged: true)
+        }
+    }
+
+    /// Bulbul gives no word times. The word is a guess: the player is at some
+    /// fraction of the audio, so the voice is near the same fraction of the
+    /// characters.
+    private func updateWord() {
+        guard shownChunk == reader.index, !words.isEmpty, let lm = textView.layoutManager,
+              let fraction = reader.playbackFraction else { return }
+        let chunk = reader.chunkRanges[shownChunk]
+        let position = Int(fraction * Double(chunk.length))
+        var w = 0
+        for (i, r) in words.enumerated() {
+            if r.location > position { break }
+            w = i
+        }
+        guard w != shownWord else { return }
+        func absolute(_ i: Int) -> NSRange { NSRange(location: chunk.location + words[i].location, length: words[i].length) }
+        if words.indices.contains(shownWord) {
+            lm.addTemporaryAttribute(.backgroundColor, value: Palette.current.sentence, forCharacterRange: absolute(shownWord))
+        }
+        lm.addTemporaryAttribute(.backgroundColor, value: Palette.current.word, forCharacterRange: absolute(w))
+        shownWord = w
+        Test.trace("word chunk \(shownChunk + 1) word \(w + 1)/\(words.count) at \(String(format: "%.2f", fraction))")
+        followScroll(sentenceChanged: false)
+    }
+
+    /// Keep the sentence that plays in view.
+    private func followScroll(sentenceChanged: Bool) {
+        guard Prefs.follow, !followPaused, reader.chunkRanges.indices.contains(shownChunk),
+              let lm = textView.layoutManager, let tc = textView.textContainer else { return }
+        let chunk = reader.chunkRanges[shownChunk]
+        let wordStart = chunk.location + (words.indices.contains(shownWord) ? words[shownWord].location : 0)
+        let top = textView.textContainerOrigin.y
+        let line = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: wordStart), effectiveRange: nil)
+            .offsetBy(dx: 0, dy: top)
+        let sentence = lm.boundingRect(forGlyphRange: lm.glyphRange(forCharacterRange: chunk, actualCharacterRange: nil), in: tc)
+            .offsetBy(dx: 0, dy: top)
+        let visible = scroll.contentView.bounds
+
+        var target: CGFloat?
+        if Prefs.centered {
+            target = line.midY - visible.height / 2
+        } else if sentenceChanged, sentence.minY < visible.minY || sentence.maxY > visible.maxY {
+            target = sentence.minY - 3
+        } else if line.minY < visible.minY || line.maxY > visible.maxY {
+            // A sentence taller than the view: move with the line.
+            target = line.minY - 3
+        }
+        guard let wanted = target else { return }
+        let y = min(max(wanted, 0), max(0, textView.frame.height - visible.height))
+        guard abs(y - visible.minY) > 0.5, y != glideTarget else { return }
+        Test.trace("scroll to \(Int(y)) of \(Int(textView.frame.height)) \(Prefs.centered ? "centered" : "into view")")
+        let clip = scroll.contentView
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            clip.setBoundsOrigin(NSPoint(x: 0, y: y))
+        } else {
+            // A short glide, so the eye can follow the text to its new place.
+            glideTarget = y
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.2
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+                clip.animator().setBoundsOrigin(NSPoint(x: 0, y: y))
+            }, completionHandler: { [weak self] in
+                if self?.glideTarget == y { self?.glideTarget = nil }
+            })
+        }
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private func updateProgress() {
+        let progress = reader.progress
+        // The mouse holds the slider: do not pull it away.
+        if !slider.isHeld {
+            slider.value = progress
+            let percent = "\(Int(progress * 100))%"
+            if percentLabel.stringValue != percent { percentLabel.stringValue = percent }
+        }
+        let left = Self.leftTitle(seconds: reader.remainingSeconds)
+        if leftLabel.stringValue != left { leftLabel.stringValue = left }
+        let line = "progress \(Int(progress * 100))% \(left)"
+        if line != lastProgressLine { lastProgressLine = line; Test.trace(line) }
+    }
+    private var lastProgressLine = ""
+
+    static func leftTitle(seconds: Double) -> String {
+        seconds < 60 ? "Less than a minute left" : "About \(Int((seconds / 60).rounded())) min left"
+    }
+
+    /// While audio plays, move the word highlight and the slider 16 times a
+    /// second. The timer stops with the audio, so an idle panel costs nothing.
+    private func setTicking(_ on: Bool) {
+        if on, tick == nil {
+            tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 16, repeats: true) { [weak self] _ in
+                self?.updateWord()
+                self?.updateProgress()
+            }
+        } else if !on, tick != nil {
+            tick?.invalidate()
+            tick = nil
+        }
+    }
+
+    // MARK: Show
 
     /// Show a short message in the panel, for example an API error. It also
     /// opens the panel when no read is active ("Select some text first").
@@ -933,33 +1959,59 @@ final class PlayerController {
         let active = reader.hasContent
         let showing = active || !messageLabel.isHidden || forceVisible
         guard showing else {
+            setTicking(false)
             panel.orderOut(nil)
             return
         }
 
-        textLabel.stringValue = reader.currentText
-        textLabel.isHidden = !active
-        countLabel.stringValue = active ? "\(reader.index + 1) of \(reader.chunks.count)" : ""
+        titleLabel.stringValue = reader.source.map { "From \($0)" } ?? "Boyle"
+        for v in [scroll, slider, labelsRow!, controlsRow!] as [NSView] { v.isHidden = !active }
+        settingsBox.isHidden = !(active && settingsOpen)
+        settingsButton.contentTintColor = settingsOpen ? Theme.accent : .labelColor
+        settingsButton.toolTip = settingsOpen ? "Hide settings" : "Show settings"
+        settingsButton.setAccessibilityLabel(settingsButton.toolTip)
+
         rateButton.title = Self.rateTitle(Prefs.rate)
-        playButton.isEnabled = active
+        if let i = Config.speakers.firstIndex(where: { $0.id == Prefs.speaker }) { voicePopUp.selectItem(at: i) }
+        for s in switches {
+            let on: Bool
+            switch s.key {
+            case "follow": on = Prefs.follow
+            case "centered": on = Prefs.centered
+            case "prepare": on = Prefs.prepare
+            default: on = Prefs.saveAudio
+            }
+            s.control.isOn = on
+        }
+        // "Centered" has no effect while follow is off.
+        if let c = switches.first(where: { $0.key == "centered" })?.control, c.isEnabled != Prefs.follow {
+            c.isEnabled = Prefs.follow
+            c.needsDisplay = true
+        }
+        for s in swatches { s.chosen = s.tag == Prefs.palette }
+        sentenceChip.fill = Palette.current.sentence
+        wordChip.fill = Palette.current.word
+
         switch reader.state {
         case .playing:
-            playButton.setSymbol("pause.fill", size: 16)
+            playButton.setSymbol("pause.fill", size: 15)
             playButton.toolTip = "Pause"
             spinner.stopAnimation(nil)
         case .paused:
-            playButton.setSymbol("play.fill", size: 16)
+            playButton.setSymbol("play.fill", size: 15)
             playButton.toolTip = "Play"
             spinner.stopAnimation(nil)
         case .loading:
-            playButton.setSymbol("pause.fill", size: 16)
+            playButton.setSymbol("pause.fill", size: 15)
+            playButton.toolTip = "Pause"
             spinner.startAnimation(nil)
         case .idle:
             spinner.stopAnimation(nil)
         }
+        playButton.setAccessibilityLabel(playButton.toolTip)
 
         panel.contentView?.layoutSubtreeIfNeeded()
-        let size = panel.contentView?.fittingSize ?? NSSize(width: 360, height: 120)
+        let size = panel.contentView?.fittingSize ?? NSSize(width: Self.width, height: 220)
         var frame = panel.frame
         // Grow downward: the top edge stays where the user put the panel.
         let top = frame.maxY
@@ -972,6 +2024,16 @@ final class PlayerController {
             frame.origin.y = top - size.height
         }
         panel.setFrame(frame, display: true)
+
+        // The text needs its final width before a highlight or a scroll.
+        if active {
+            if shownRead != reader.readID { loadTranscript() }
+            if shownChunk != reader.index || shownPalette != Prefs.palette { showChunk() }
+            updateWord()
+            updateProgress()
+        }
+        setTicking(active && reader.state == .playing)
+
         // No open animation: the hotkey opens this panel many times a day.
         panel.orderFrontRegardless()
     }
@@ -979,6 +2041,42 @@ final class PlayerController {
     static func rateTitle(_ rate: Float) -> String {
         let s = String(format: "%.2f", rate).replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
         return (s.hasSuffix(".") ? String(s.dropLast()) : s) + "×"
+    }
+
+    // MARK: Test hooks (used only with --say and --script)
+
+    /// The panel's place on the screen, as screencapture -R wants it.
+    func testFrame() -> String {
+        let f = panel.frame
+        let h = NSScreen.screens.first?.frame.height ?? 0
+        return "\(Int(f.minX)),\(Int(h - f.maxY)),\(Int(f.width)),\(Int(f.height))"
+    }
+
+    /// Send a real mouse down and up to the panel at a character of the text.
+    func testClick(character: Int) {
+        guard let lm = textView.layoutManager, let tc = textView.textContainer else { return }
+        textView.scrollRangeToVisible(NSRange(location: character, length: 1))
+        var r = lm.boundingRect(forGlyphRange: lm.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil), in: tc)
+        r = r.offsetBy(dx: textView.textContainerOrigin.x, dy: textView.textContainerOrigin.y)
+        let point = textView.convert(NSPoint(x: r.midX, y: r.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let e = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                panel.sendEvent(e)
+            }
+        }
+    }
+
+    /// Act as a hand scroll: move the text and pause follow.
+    func testUserScroll(to y: CGFloat) {
+        followPaused = true
+        scroll.contentView.setBoundsOrigin(NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        Test.trace("user scroll to \(Int(y))")
+    }
+
+    func testState() -> String {
+        "visible top \(Int(scroll.contentView.bounds.minY)) chunk \(shownChunk + 1) word \(shownWord + 1) followPaused \(followPaused) panel \(Int(panel.frame.width))x\(Int(panel.frame.height))"
     }
 }
 
@@ -1009,7 +2107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        registerHotKeys()
+        // A test copy must not take the hotkeys of the copy the user runs.
+        if !Test.active { registerHotKeys() }
+        AudioCache.prune()
         lastApp = NSWorkspace.shared.frontmostApplication
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                                           object: nil, queue: .main) { [weak self] note in
@@ -1022,18 +2122,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
 
-        // `Boyle --say "text"` starts a read at launch. Used to test the audio
-        // path without a selection.
-        if let i = CommandLine.arguments.firstIndex(of: "--say"), CommandLine.arguments.count > i + 1,
-           let key = KeyStore.read() {
-            _ = reader.start(text: CommandLine.arguments[i + 1], apiKey: key)
-            reader.onLog = { line in print(line); fflush(stdout) }
+        // `Boyle --say "text"` or `--say-file path` starts a read at launch.
+        // Used to test the audio path without a selection.
+        if Test.active {
+            runTestRead()
             return
         }
 
         if !Selection.isTrusted { Selection.promptForAccess() }
         if KeyStore.read() == nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.askForKey() }
+        }
+    }
+
+    /// Start a read and say so when it starts at a saved place.
+    private func begin(_ text: String, key: String, source: String?) -> Bool {
+        guard reader.start(text: text, apiKey: key, source: source) else { return false }
+        if reader.resumed {
+            player.showMessage("Reading on from where you stopped.", seconds: 4)
+        }
+        return true
+    }
+
+    // MARK: Test run
+
+    /// `--script "0:prepare=0;3:seek=0.5;9:quit"` runs each command at its
+    /// second. Commands at second 0 run before the read starts. Add
+    /// `--keep-prefs` to keep the test settings of the run before.
+    private func runTestRead() {
+        if !Test.args.contains("--keep-prefs") { Prefs.resetForTest() }
+        var steps: [(at: Double, command: String)] = []
+        for part in (Test.value("--script") ?? "").split(separator: ";") {
+            let pair = part.split(separator: ":", maxSplits: 1)
+            if pair.count == 2, let t = Double(pair[0]) { steps.append((t, String(pair[1]))) }
+        }
+        for s in steps where s.at == 0 { runTest(s.command) }
+        var text = Test.value("--say") ?? ""
+        if let path = Test.value("--say-file") { text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? "" }
+        guard let key = KeyStore.read() else { print("no key"); exit(1) }
+        if !begin(text, key: key, source: Test.value("--source")) { print("no words"); exit(1) }
+        for s in steps where s.at > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + s.at) { self.runTest(s.command) }
+        }
+    }
+
+    private func runTest(_ command: String) {
+        let pair = command.split(separator: "=", maxSplits: 1).map(String.init)
+        let arg = pair.count > 1 ? pair[1] : ""
+        Test.trace("> \(command)")
+        switch pair[0] {
+        case "follow", "centered", "prepare", "saveAudio": player.setOption(pair[0], arg == "1")
+        case "palette": player.setPalette(Int(arg) ?? 0)
+        case "settings": player.toggleSettings()
+        case "seek": reader.seek(progress: Double(arg) ?? 0)
+        case "startover": reader.startOver()
+        case "click": player.testClick(character: Int(arg) ?? 0)
+        case "scroll": player.testUserScroll(to: CGFloat(Double(arg) ?? 0))
+        case "next": reader.step(1)
+        case "prev": reader.step(-1)
+        case "pause": reader.togglePause()
+        case "rate": reader.setRate(Float(arg) ?? 1)
+        case "voice": Prefs.speaker = arg; reader.speakerChanged()
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "state": Test.trace("state \(reader.state) index \(reader.index + 1) \(player.testState())")
+        case "frame": Test.trace("frame \(player.testFrame())")
+        case "stop": reader.stop()
+        case "message": player.showMessage(arg, seconds: 3)
+        case "quit": exit(0)
+        default: Test.trace("unknown command")
         }
     }
 
@@ -1108,7 +2265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Selection.promptForAccess()
             return
         }
-        Selection.read { [weak self] text in
+        Selection.read { [weak self] text, source in
             guard let self = self else { return }
             guard let text = text else {
                 let secure = IsSecureEventInputEnabled()
@@ -1118,7 +2275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     seconds: 6)
                 return
             }
-            if !self.reader.start(text: text, apiKey: key) {
+            if !self.begin(text, key: key, source: source) {
                 self.player.showMessage("That selection has no words to read.", seconds: 4)
             }
         }
@@ -1133,7 +2290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         Log.write("read clipboard, \(text.count) chars")
-        if !reader.start(text: text, apiKey: key) {
+        if !begin(text, key: key, source: "clipboard") {
             player.showMessage("The clipboard has no words to read.", seconds: 4)
         }
     }
@@ -1203,7 +2360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func readAloudService(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString>) {
         guard let text = pboard.string(forType: .string) else { return }
         guard let key = KeyStore.read() else { return askForKey() }
-        if !reader.start(text: text, apiKey: key) {
+        if !begin(text, key: key, source: nil) {
             player.showMessage("That selection has no text to read.", seconds: 4)
         }
     }
@@ -1264,7 +2421,7 @@ if arguments.contains("--chunks") {
 }
 
 // A second copy would fight the first for the hotkeys. Keep the one that runs.
-if !arguments.contains("--say"),
+if !Test.active,
    NSRunningApplication.runningApplications(withBundleIdentifier: "local.boyle")
     .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
     exit(0)
